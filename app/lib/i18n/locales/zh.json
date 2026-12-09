@@ -171,6 +171,12 @@
     "connectionUnavailable": "此连接暂时不可用",
     "connectionExpired": "配对已过期，请在设置中重新连接。"
   },
+  "conversationSwitcher": {
+    "title": "连接与会话",
+    "description": "切换主机，或打开另一个会话",
+    "connections": "连接",
+    "sessions": "会话"
+  },
   "settings": {
     "title": "设置",
     "appearance": "外观",

@@ -169,6 +169,12 @@
     "connectionUnavailable": "This connection is unavailable",
     "connectionExpired": "Pairing expired. Connect again in settings."
   },
+  "conversationSwitcher": {
+    "title": "Connections and sessions",
+    "description": "Switch hosts or open another conversation",
+    "connections": "Connections",
+    "sessions": "Sessions"
+  },
   "settings": {
     "title": "Settings",
     "appearance": "APPEARANCE",

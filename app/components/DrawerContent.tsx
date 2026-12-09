@@ -7,15 +7,6 @@ import { useTheme } from "@/contexts/ThemeContext";
 import { useApi, FileEntry } from "@/hooks/useApi";
 import { gPI } from "@/plugins";
 import { usePlugins } from "@/plugins/context";
-import {
-  clearPendingPocketSession,
-  pocketConnectionId,
-  pocketConnectionLabel,
-  pocketSessionStatus,
-  pocketThreadSession,
-  listPocketThreads,
-  setPendingPocketSession,
-} from "@/lib/pocket-connections";
 import InfoSheet from "@/components/InfoSheet";
 import InputModal from "@/components/InputModal";
 import { DrawerContentComponentProps, useDrawerStatus } from "@react-navigation/drawer";
@@ -40,11 +31,10 @@ import {
   Trash,
   X,
 } from "lucide-react-native";
-import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import React, { useEffect, useRef, useState, useCallback } from "react";
 import {
   Alert,
   Animated,
-  AppState,
   Easing,
   Image,
   InteractionManager,
@@ -191,8 +181,7 @@ function SessionFileIcon({
 export default function DrawerContent(props: DrawerContentComponentProps) {
   const { colors, fonts, isDark, chatSkin } = useTheme();
   const {
-    status, disconnect, pocketServer, activeConnectionId, sessionCode,
-    getPairedSessions, resumeSession,
+    status, disconnect,
   } = useConnection();
   const { fs } = useApi();
   const { t } = useTranslation();
@@ -218,12 +207,6 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
   const [loadingEditorDirs, setLoadingEditorDirs] = useState<Set<string>>(new Set());
   const [editorTreeError, setEditorTreeError] = useState<string | null>(null);
   const [selectedSessionAction, setSelectedSessionAction] = useState<SessionItem | null>(null);
-  const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
-  const [connectionSessions, setConnectionSessions] = useState<Record<string, SessionItem[]>>({});
-  const [connectionErrors, setConnectionErrors] = useState<Record<string, string>>({});
-  const [connectionsLoading, setConnectionsLoading] = useState(false);
-  const [pairedConnections, setPairedConnections] = useState<{ id: string; label: string; root: string; origin: string; paired: any }[]>([]);
-  const connectionLoadGenerationRef = useRef(0);
   const [renameSessionTarget, setRenameSessionTarget] = useState<SessionItem | null>(null);
   const [pendingRenameSessionTarget, setPendingRenameSessionTarget] = useState<SessionItem | null>(null);
   const inputRef = useRef<TextInput>(null);
@@ -284,161 +267,30 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
   // Group sessions by backend for AI plugin; flat list for other plugins
   const isAiPlugin = effectivePluginId === 'ai';
   type SessionGroup = { key: string; label: string; sessions: SessionItem[] };
-  // Pocket sessions are rendered from their host's directory group below.
-  // Excluding their registry copy here prevents the active thread from
-  // appearing once under "Codex" and again under the host name.
-  const localSessions = selectedConnectionId
-    ? []
-    : filteredSessions.filter((session) =>
-        !session.connectionId || !pairedConnections.some((connection) => connection.id === session.connectionId)
-      );
-  const visibleConnections = selectedConnectionId
-    ? pairedConnections.filter(connection => connection.id === selectedConnectionId)
-    : pairedConnections;
   const sessionGroups: SessionGroup[] = isAiPlugin
     ? (() => {
-        const opencode = localSessions.filter((s) => !s.backend || s.backend === 'opencode');
-        const codex = localSessions.filter((s) => s.backend === 'codex');
+        const opencode = filteredSessions.filter((s) => !s.backend || s.backend === 'opencode');
+        const codex = filteredSessions.filter((s) => s.backend === 'codex');
         const groups: SessionGroup[] = [];
         if (opencode.length > 0) groups.push({ key: 'local:opencode', label: 'OpenCode', sessions: opencode });
         if (codex.length > 0) groups.push({ key: 'local:codex', label: 'Codex', sessions: codex });
-        for (const connection of visibleConnections) {
-          // The active host has a live registry entry for every open tab. Use
-          // that entry instead of a separate copy of the Pocket directory, and
-          // overlay its current title and turn status on the directory item.
-          const registered = connection.id === activeConnectionId
-            ? new Map(
-                filteredSessions
-                  .filter((session) => session.connectionId === connection.id && !!session.sessionId)
-                  .map((session) => [session.sessionId!, session] as const),
-              )
-            : null;
-          const remote = (connectionSessions[connection.id] || [])
-            .filter((session) => session.title.toLowerCase().includes(search.toLowerCase()))
-            .map((session) => {
-              const live = registered?.get(session.sessionId!);
-              if (!live) return session;
-              return {
-                ...session,
-                title: live.title || session.title,
-                // The server list is the source of truth for every host,
-                // including unopened threads.  Local events only need to
-                // override it while a turn is active or has failed.
-                status: live.status === 'running' || live.status === 'error'
-                  ? live.status
-                  : session.status,
-              } satisfies SessionItem;
-            })
-            .filter((session, index, items) =>
-              items.findIndex((candidate) => candidate.sessionId === session.sessionId) === index
-            );
-          if (registered) {
-            for (const session of registered.values()) {
-              if (!remote.some((item) => item.sessionId === session.sessionId)) remote.push(session);
-            }
-            remote.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-          }
-          if (remote.length > 0) {
-            groups.push({ key: `pocket:${connection.id}`, label: connection.label, sessions: remote });
-          }
-        }
         return groups;
       })()
     : filteredSessions.length > 0
     ? [{ key: 'default', label: '', sessions: filteredSessions }]
     : [];
 
-  const selectedConnection = selectedConnectionId
-    ? pairedConnections.find(connection => connection.id === selectedConnectionId) ?? null
-    : null;
   const hasVisibleSessions = sessionGroups.some(group => group.sessions.length > 0);
 
   const pluginDef = effectivePluginId ? getPlugin(effectivePluginId) : null;
   const pluginName = pluginDef?.name ?? t('drawer.sessionsDefault');
+  // AI conversations live behind the clickable workspace title. Keep the
+  // drawer focused on workspace tools so there is only one navigation path.
   const shouldHideSearchAndSessions = effectivePluginId
-    ? HIDE_SIDEBAR_SESSION_PLUGIN_IDS.has(effectivePluginId)
+    ? HIDE_SIDEBAR_SESSION_PLUGIN_IDS.has(effectivePluginId) || effectivePluginId === 'ai'
     : false;
 
   const isChatSkin = chatSkin === "gpt" && effectivePluginId === "ai";
-
-  const refreshConnections = useCallback(async (quiet = false) => {
-    const generation = ++connectionLoadGenerationRef.current;
-    if (!quiet) setConnectionsLoading(true);
-    try {
-      const paired = await getPairedSessions();
-      const pocketConnections = paired
-        .filter(item => !!item.pocketOrigin)
-        .map(item => {
-          const origin = item.pocketOrigin!;
-          const root = item.root || '';
-          return {
-            id: pocketConnectionId(origin, root),
-            label: pocketConnectionLabel({ origin, root }),
-            root,
-            origin,
-            paired: item,
-          };
-        });
-      if (generation !== connectionLoadGenerationRef.current) return;
-      setPairedConnections(pocketConnections);
-      const results = await Promise.allSettled(pocketConnections.map(async connection => {
-        const threads = await listPocketThreads({ origin: connection.origin, token: connection.paired.sessionPassword });
-        return threads.map(thread => {
-          const session = pocketThreadSession(thread);
-          return {
-            id: `${connection.id}:${thread.id}`,
-            sessionId: thread.id,
-            connectionId: connection.id,
-            connectionLabel: connection.label,
-            title: session.title,
-            backend: 'codex',
-            status: pocketSessionStatus(thread),
-            updatedAt: session.time?.updated ?? 0,
-          } satisfies SessionItem;
-        });
-      }));
-      if (generation !== connectionLoadGenerationRef.current) return;
-      const nextSessions: Record<string, SessionItem[]> = {};
-      const nextErrors: Record<string, string> = {};
-      results.forEach((result, index) => {
-        const connection = pocketConnections[index];
-        if (result.status === 'fulfilled') {
-          nextSessions[connection.id] = [...result.value]
-            .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-        } else {
-          nextErrors[connection.id] = result.reason instanceof Error ? result.reason.message : t('drawer.connectionUnavailable');
-        }
-      });
-      setConnectionSessions(nextSessions);
-      setConnectionErrors(nextErrors);
-    } finally {
-      if (!quiet && generation === connectionLoadGenerationRef.current) setConnectionsLoading(false);
-    }
-  }, [getPairedSessions, t]);
-
-  useEffect(() => {
-    if (effectivePluginId !== 'ai') return;
-
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const refresh = async (quiet: boolean) => {
-      if (!cancelled && AppState.currentState === 'active') {
-        await refreshConnections(quiet);
-      }
-      if (!cancelled) timer = setTimeout(() => void refresh(true), 3_000);
-    };
-    void refresh(false);
-    const subscription = AppState.addEventListener('change', nextState => {
-      if (nextState !== 'active' || cancelled) return;
-      if (timer) clearTimeout(timer);
-      void refresh(true);
-    });
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-      subscription.remove();
-    };
-  }, [effectivePluginId, refreshConnections]);
 
   const handleSessionPress = (id: string) => {
     // If viewing editor sessions from explorer tab, switch to editor first
@@ -447,35 +299,6 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
     }
     reg?.onSessionPress(id);
     props.navigation.closeDrawer();
-  };
-
-  const handleConnectionSessionPress = async (connectionId: string, sessionId: string) => {
-    const connection = pairedConnections.find(item => item.id === connectionId);
-    if (!connection) return;
-    // Switching a thread on the host that is already connected is entirely
-    // local. Reconnecting here used to clear the AI panel, fetch every session
-    // again, and show its loading state on every sidebar tap.
-    if (connectionId === activeConnectionId) {
-      const openSession = reg?.sessions.find(item =>
-        item.connectionId === connectionId && item.sessionId === sessionId
-      );
-      if (openSession) {
-        reg?.onSessionPress(openSession.id);
-        props.navigation.closeDrawer();
-        return;
-      }
-    }
-    setPendingPocketSession(connectionId, sessionId);
-    try {
-      await resumeSession(connection.paired);
-      props.navigation.closeDrawer();
-    } catch (error) {
-      clearPendingPocketSession();
-      Alert.alert(
-        t('drawer.connectionUnavailable'),
-        error instanceof Error ? error.message : String(error),
-      );
-    }
   };
 
   const handleSessionClose = (id: string) => {
@@ -814,9 +637,7 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
             return (
               <>
                 {limited.map((item) => {
-                  const isActive = item.connectionId
-                    ? item.connectionId === activeConnectionId && item.sessionId === activeSessionId
-                    : !selectedConnectionId && item.id === activeSessionId;
+                  const isActive = item.id === activeSessionId;
                   const sessionStatus = item.status;
                   const statusColor = sessionStatus === "running"
                     ? colors.accent.default
@@ -835,9 +656,7 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
                   return (
                     <TouchableOpacity
                       key={item.id}
-                      onPress={() => item.connectionId && item.sessionId
-                        ? void handleConnectionSessionPress(item.connectionId, item.sessionId)
-                        : handleSessionPress(item.id)}
+                      onPress={() => handleSessionPress(item.id)}
                       onLongPress={() => setSelectedSessionAction(item)}
                       activeOpacity={0.7}
                       style={[
@@ -961,79 +780,7 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
 
             <SessionContainer style={styles.sessionsSection} {...scrollProps}>
               {drawerNavigation}
-              {effectivePluginId === 'ai' ? (
-                <View style={styles.connectionTextSection}>
-                  <Text style={[styles.sessionsLabel, { color: colors.fg.muted, fontFamily: fonts.sans.medium }]}>
-                    {t('drawer.manageConnections')}
-                  </Text>
-                  {connectionsLoading ? (
-                    <Text style={[styles.connectionTextRow, { color: colors.fg.subtle, fontFamily: fonts.sans.regular }]}>
-                      {t('drawer.loadingSessions')}
-                    </Text>
-                  ) : pairedConnections.length === 0 ? (
-                    <TouchableOpacity
-                      accessibilityRole="button"
-                      activeOpacity={0.7}
-                      onPress={() => router.push('/settings/app')}
-                      style={styles.connectionTextRow}
-                    >
-                      <Text style={{ color: colors.accent.default, fontFamily: fonts.sans.regular, fontSize: typography.body }}>
-                        {t('settingsApp.addConnection')}
-                      </Text>
-                    </TouchableOpacity>
-                  ) : (
-                    <>
-                      <TouchableOpacity
-                        accessibilityRole="radio"
-                        accessibilityState={{ selected: selectedConnectionId === null }}
-                        activeOpacity={0.7}
-                        onPress={() => setSelectedConnectionId(null)}
-                        style={styles.connectionTextRow}
-                      >
-                        <Text style={{ color: selectedConnectionId === null ? colors.fg.default : colors.fg.muted, fontFamily: fonts.sans.regular, fontSize: typography.body }}>
-                          {t('drawer.allConnections')}
-                        </Text>
-                        {selectedConnectionId === null ? (
-                          <Text style={{ color: colors.accent.default, fontFamily: fonts.sans.regular, fontSize: typography.caption }}>
-                            {t('common.current')}
-                          </Text>
-                        ) : null}
-                      </TouchableOpacity>
-                      {pairedConnections.map(connection => {
-                        const selected = selectedConnectionId === connection.id;
-                        const error = connectionErrors[connection.id];
-                        return (
-                          <TouchableOpacity
-                            key={connection.id}
-                            accessibilityRole="radio"
-                            accessibilityState={{ selected }}
-                            activeOpacity={0.7}
-                            onPress={() => setSelectedConnectionId(connection.id)}
-                            style={styles.connectionTextRow}
-                          >
-                            <Text numberOfLines={1} style={{ flex: 1, color: selected ? colors.fg.default : colors.fg.muted, fontFamily: fonts.sans.regular, fontSize: typography.body }}>
-                              {connection.label}
-                            </Text>
-                            <Text style={{ color: error ? colors.git.deleted : (selected ? colors.accent.default : colors.fg.subtle), fontFamily: fonts.sans.regular, fontSize: typography.caption }}>
-                              {error ? t('drawer.connectionUnavailable') : (selected ? t('common.current') : '')}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                      <TouchableOpacity
-                        accessibilityRole="button"
-                        activeOpacity={0.7}
-                        onPress={() => router.push('/settings/app')}
-                        style={styles.connectionTextRow}
-                      >
-                        <Text style={{ color: colors.accent.default, fontFamily: fonts.sans.regular, fontSize: typography.body }}>
-                          {t('settingsApp.addConnection')}
-                        </Text>
-                      </TouchableOpacity>
-                    </>
-                  )}
-                </View>
-              ) : isChatSkin ? (
+              {isChatSkin ? (
                 <Text style={[styles.sessionsLabel, { color: colors.fg.muted, fontFamily: fonts.sans.semibold }]}>
                   {t('themeSettings.chatSkinRecents')}
                 </Text>
@@ -1053,9 +800,7 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
               ) : !hasVisibleSessions ? (
                 <View style={[styles.emptyState, { paddingTop: 50 }]}>
                   <Text style={[styles.emptyText, { color: colors.fg.subtle, fontFamily: fonts.sans.regular }]}>
-                    {selectedConnection && connectionErrors[selectedConnection.id]
-                      ? t('drawer.connectionUnavailable')
-                      : t('drawer.noSessionsYet')}
+                    {t('drawer.noSessionsYet')}
                   </Text>
                 </View>
               ) : drawerNavigation ? sessionList : (
@@ -1259,16 +1004,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 0,
     paddingTop: 0,
     gap: 4,
-  },
-  connectionTextSection: {
-    paddingBottom: 10,
-  },
-  connectionTextRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 7,
   },
   sessionsLabel: {
     fontSize: typography.subHeading,

@@ -8,10 +8,11 @@ import { StyleSheet, Text, TouchableOpacity, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTranslation } from "react-i18next";
 
-export default function ChatSkinHeader({ backend, title, onNewChat, menu }: {
+export default function ChatSkinHeader({ backend, title, onNewChat, onTitlePress, menu }: {
   backend: string;
   title?: string;
   onNewChat: () => void;
+  onTitlePress?: () => void;
   menu: ReactNode;
 }) {
   const { colors, fonts } = useTheme();
@@ -34,7 +35,7 @@ export default function ChatSkinHeader({ backend, title, onNewChat, menu }: {
       >
         <List size={22} color={colors.fg.default} strokeWidth={1.8} />
       </TouchableOpacity>
-      <WorkspaceTitle style={styles.heading} title={title || backend}>
+      <WorkspaceTitle style={styles.heading} title={title || backend} onPress={onTitlePress}>
         <Text style={{ color: colors.fg.muted, fontFamily: fonts.sans.medium, fontSize: 12 }} numberOfLines={1}>
           {title ? `Lunel · ${backend}` : "Lunel"}
         </Text>

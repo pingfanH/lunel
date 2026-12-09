@@ -49,6 +49,7 @@ interface HeaderProps<T extends BaseTab> {
   rightAccessory?: React.ReactNode;
   rightAccessoryWidth?: number;
   onBack?: () => void;
+  onTitlePress?: () => void;
 
   // Tab-based headers
   tabs?: T[];
@@ -92,6 +93,7 @@ function Header<T extends BaseTab>({
   rightAccessory,
   rightAccessoryWidth = 45,
   onBack,
+  onTitlePress,
   tabs,
   activeTabId,
   onTabPress,
@@ -227,7 +229,7 @@ function Header<T extends BaseTab>({
                 <HamburgerIcon color={colors.fg.default} />
               </TouchableOpacity>
               {leftAccessory}
-              <WorkspaceTitle title={currentTitle} style={styles.workspaceTitle}
+              <WorkspaceTitle title={currentTitle} style={styles.workspaceTitle} onPress={onTitlePress}
                 tabs={tool === "ai" ? undefined : titleMenuTabs?.items ?? tabs}
                 activeTabId={titleMenuTabs?.activeId ?? activeTabId}
                 onTabPress={titleMenuTabs?.onPress ?? onTabPress}
@@ -263,9 +265,17 @@ function Header<T extends BaseTab>({
               </TouchableOpacity>
               {leftAccessory}
               {title && (
-                <Text style={[styles.title, { color: colors.fg.default }]} numberOfLines={1} ellipsizeMode="tail">
-                  {title.length > 20 ? title.slice(0, 20) + "…" : title}
-                </Text>
+                onTitlePress ? (
+                  <TouchableOpacity accessibilityRole="button" onPress={onTitlePress} style={styles.titleButton}>
+                    <Text style={[styles.title, { color: colors.fg.default }]} numberOfLines={1} ellipsizeMode="tail">
+                      {title.length > 20 ? title.slice(0, 20) + "…" : title}
+                    </Text>
+                  </TouchableOpacity>
+                ) : (
+                  <Text style={[styles.title, { color: colors.fg.default }]} numberOfLines={1} ellipsizeMode="tail">
+                    {title.length > 20 ? title.slice(0, 20) + "…" : title}
+                  </Text>
+                )
               )}
               {rightAccessory ? (
                 <View style={[styles.rightAccessory, { width: rightAccessoryWidth, height: 45, alignItems: "center", justifyContent: "center" }]}>
@@ -361,6 +371,7 @@ const styles = StyleSheet.create({
     marginLeft: 6,
     flexShrink: 1,
   },
+  titleButton: { flexShrink: 1, minHeight: 40, justifyContent: "center" },
   rightAccessory: {
     marginLeft: "auto",
     marginRight: 0,
