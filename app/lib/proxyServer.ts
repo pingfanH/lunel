@@ -206,6 +206,56 @@ export function stopAllServers(): void {
   sendControlMessage = null;
 }
 
+export type BrowserProxy = { port: number; close: () => void };
+type BrowserSocket = Parameters<NonNullable<Parameters<NonNullable<typeof TcpSocket>['createServer']>[1]>>[0];
+
+export function listenForBrowserProxy(forward: (socket: BrowserSocket) => void): Promise<BrowserProxy> {
+  const tcp = TcpSocket;
+  if (!tcp) return Promise.reject(new Error('TCP sockets are unavailable'));
+  return new Promise((resolve, reject) => {
+    const connections = new Set<BrowserSocket>();
+    let closed = false;
+    const server = tcp.createServer({ pauseOnConnect: true }, socket => {
+      if (closed || connections.size >= 32) {
+        socket.destroy();
+        return;
+      }
+      connections.add(socket);
+      socket.once('close', () => connections.delete(socket));
+      socket.on('error', () => socket.destroy());
+      try {
+        forward(socket);
+      } catch {
+        socket.destroy();
+      }
+    });
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      for (const socket of connections) socket.destroy();
+      server.close();
+    };
+    server.on('error', error => {
+      close();
+      reject(error);
+    });
+    server.listen({ port: 0, host: '127.0.0.1' }, () => {
+      const port = server.address()?.port;
+      if (port) resolve({ port, close });
+      else {
+        close();
+        reject(new Error('Browser proxy did not receive a local port'));
+      }
+    });
+  });
+}
+
+export function startLunelBrowserProxy(port: number): Promise<BrowserProxy> {
+  return listenForBrowserProxy(socket => {
+    void handleIncomingConnection(socket, port, true).catch(() => socket.destroy());
+  });
+}
+
 export function getActiveServers(): number[] {
   return Array.from(activeServers.keys());
 }
@@ -725,7 +775,7 @@ function stopPortServer(port: number): void {
   bindConflictLoggedAt.delete(port);
 }
 
-async function handleIncomingConnection(tcpSocket: any, port: number): Promise<void> {
+async function handleIncomingConnection(tcpSocket: any, port: number, browserTraffic = false): Promise<void> {
   if (!sessionCode || !sendControlMessage) {
     logger.warn('proxy', 'dropping localhost connection before tunnel setup', {
       port,
@@ -756,23 +806,25 @@ async function handleIncomingConnection(tcpSocket: any, port: number): Promise<v
     hasSessionPassword: Boolean(sessionPassword),
   });
 
-  let initialProtocol: InitialClientProtocol;
-  let bufferedClientChunks: Uint8Array[];
-  try {
-    const sniffed = await sniffInitialClientProtocol(tcpSocket, tunnelId, port);
-    initialProtocol = sniffed.protocol;
-    bufferedClientChunks = sniffed.bufferedChunks;
-  } catch (error) {
-    logger.info('proxy', 'dropping localhost connection before proxy tunnel creation', {
-      tunnelId,
-      port,
-      remoteAddress: tcpSocket?.remoteAddress ?? null,
-      remotePort: tcpSocket?.remotePort ?? null,
-      error: error instanceof Error ? error.message : String(error),
-      code: error instanceof Error && 'code' in error ? (error as any).code ?? null : null,
-    });
-    tcpSocket.destroy();
-    return;
+  let initialProtocol: InitialClientProtocol | 'browser_proxy' = 'browser_proxy';
+  let bufferedClientChunks: Uint8Array[] = [];
+  if (!browserTraffic) {
+    try {
+      const sniffed = await sniffInitialClientProtocol(tcpSocket, tunnelId, port);
+      initialProtocol = sniffed.protocol;
+      bufferedClientChunks = sniffed.bufferedChunks;
+    } catch (error) {
+      logger.info('proxy', 'dropping localhost connection before proxy tunnel creation', {
+        tunnelId,
+        port,
+        remoteAddress: tcpSocket?.remoteAddress ?? null,
+        remotePort: tcpSocket?.remotePort ?? null,
+        error: error instanceof Error ? error.message : String(error),
+        code: error instanceof Error && 'code' in error ? (error as any).code ?? null : null,
+      });
+      tcpSocket.destroy();
+      return;
+    }
   }
 
   const tunnel: TunnelInfo = {
@@ -877,7 +929,7 @@ async function handleIncomingConnection(tcpSocket: any, port: number): Promise<v
       const current = activeTunnels.get(tunnelId);
       const chunk = normalizeChunkToUint8Array(data);
       if (current && chunk) {
-        maybeLogClientPayload(current, chunk);
+        if (!browserTraffic) maybeLogClientPayload(current, chunk);
       }
       if (proxyWs.readyState === WebSocket.OPEN) {
         // react-native-tcp-socket gives Buffer; WebSocket.send accepts ArrayBuffer
@@ -922,7 +974,7 @@ async function handleIncomingConnection(tcpSocket: any, port: number): Promise<v
         const bytes = new Uint8Array(event.data);
         const current = activeTunnels.get(tunnelId);
         if (!current || current.closing) return;
-        maybeLogServerPayload(current, bytes);
+        if (!browserTraffic) maybeLogServerPayload(current, bytes);
         current.pendingWriteCount += 1;
         try {
           tcpSocket.write(bytes, undefined, () => {

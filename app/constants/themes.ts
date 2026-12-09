@@ -556,6 +556,19 @@ const darkTheme: ThemeColors = {
 // Theme Registry
 // =============================================================================
 
+export const gptChatThemes: Record<ThemeId, ThemeColors> = {
+  light: {
+    ...lightTheme,
+    bg: { base: '#FFFFFF', raised: '#F2F3F5', elevated: '#F8F8FA' },
+    border: { main: '#DADCE2', secondary: '#E5E6EB', tertiary: '#ECEEF2' },
+  },
+  dark: {
+    ...darkTheme,
+    bg: { base: '#0B0B0D', raised: '#212126', elevated: '#2A2A31' },
+    border: { main: '#454550', secondary: '#37373F', tertiary: '#292931' },
+  },
+};
+
 export const themes: Record<ThemeId, ThemeColors> = {
   'light': lightTheme,
   'dark': darkTheme,

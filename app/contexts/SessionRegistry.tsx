@@ -28,6 +28,13 @@ export interface SessionItem {
   id: string;
   title: string;
   backend?: string;
+  /** Last known turn state, retained while switching tabs and reconnecting. */
+  status?: "running" | "completed" | "error";
+  connectionId?: string;
+  connectionLabel?: string;
+  sessionId?: string;
+  updatedAt?: number;
+  unavailable?: boolean;
 }
 
 export interface SessionRegistration {
@@ -35,11 +42,12 @@ export interface SessionRegistration {
   activeSessionId: string | null;
   loading?: boolean;
   onSessionPress: (id: string) => void;
-  onSessionClose: (id: string) => void;
+  onSessionClose?: (id: string) => void;
   onSessionRename?: (id: string, title: string) => void;
   onCreateSession: () => void;
   onReconnectRefreshSession?: (id: string) => Promise<void> | void;
   onReconnectRefreshAll?: () => Promise<void> | void;
+  onConnectionSessionOpen?: (connectionId: string, sessionId: string) => Promise<void> | void;
 }
 
 interface SessionRegistryActionsContextType {
@@ -76,6 +84,7 @@ export function SessionRegistryProvider({ children }: { children: React.ReactNod
         existing.onCreateSession = reg.onCreateSession;
         existing.onReconnectRefreshSession = reg.onReconnectRefreshSession;
         existing.onReconnectRefreshAll = reg.onReconnectRefreshAll;
+        existing.onConnectionSessionOpen = reg.onConnectionSessionOpen;
         return prev;
       }
 

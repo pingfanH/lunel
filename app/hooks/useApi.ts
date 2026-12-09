@@ -165,7 +165,7 @@ function handleResponse<T>(response: Response): T {
 // Hook
 // ============================================================================
 
-export function useApi() {
+export function useApi(workspaceThreadId?: string | null) {
   const { sendControl: rawSendControl, sendData: rawSendData, status } = useConnection();
 
   const isConnected = status === 'connected';
@@ -182,8 +182,8 @@ export function useApi() {
     if (!isConnected) {
       return Promise.reject(blockedWhileReconnecting());
     }
-    return rawSendControl(ns, action, payload, timeoutMs);
-  }, [blockedWhileReconnecting, isConnected, rawSendControl]);
+    return rawSendControl(ns, action, workspaceThreadId !== undefined ? { ...payload, workspaceThreadId } : payload, timeoutMs);
+  }, [blockedWhileReconnecting, isConnected, rawSendControl, workspaceThreadId]);
 
   const sendData = useCallback((
     ns: string,
@@ -194,8 +194,8 @@ export function useApi() {
     if (!isConnected) {
       return Promise.reject(blockedWhileReconnecting());
     }
-    return rawSendData(ns, action, payload, timeoutMs);
-  }, [blockedWhileReconnecting, isConnected, rawSendData]);
+    return rawSendData(ns, action, workspaceThreadId !== undefined ? { ...payload, workspaceThreadId } : payload, timeoutMs);
+  }, [blockedWhileReconnecting, isConnected, rawSendData, workspaceThreadId]);
 
   // ============================================================================
   // File System API

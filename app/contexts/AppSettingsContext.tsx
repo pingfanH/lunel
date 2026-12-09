@@ -13,6 +13,8 @@ interface AppSettings {
   keepAwakeEnabled: boolean;
   brainrotSource: "youtube" | "instagram" | "x" | "tiktok";
   brainrotAiChatIntegration: boolean;
+  agentNotificationsEnabled: boolean;
+  agentNotificationSoundEnabled: boolean;
 }
 
 interface AppSettingsContextType {
@@ -25,6 +27,8 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   keepAwakeEnabled: true,
   brainrotSource: "youtube",
   brainrotAiChatIntegration: false,
+  agentNotificationsEnabled: true,
+  agentNotificationSoundEnabled: true,
 };
 
 const AppSettingsContext = createContext<AppSettingsContextType | undefined>(undefined);

@@ -31,6 +31,7 @@ import { WebView, WebViewMessageEvent } from "react-native-webview";
 import { PluginPanelProps } from "../../types";
 import { CODEMIRROR_WEB_BUNDLE } from "./codemirrorWebBundle";
 import { registerEditorController } from "./store";
+import { getScopedEditorDraft, getToolRecords, saveToolRecords, setScopedEditorDraft } from "../../conversationTools";
 
 interface EditorTab {
   id: string;
@@ -300,14 +301,14 @@ function createEditorHtml({
 </html>`;
 }
 
-export default function EditorPanel({ bottomBarHeight: _bottomBarHeight }: PluginPanelProps) {
+export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActive, conversationScope }: PluginPanelProps) {
   const { t } = useTranslation();
   const { colors, fonts, fontSelection, isDark } = useTheme();
   const { fireData, onDataEvent } = useConnection();
-  const { openTab, setDrawerContentVariant } = usePlugins();
+  const { openTab, setDrawerContentVariant, toolRecordRequest, setToolRecordRequest } = usePlugins();
   const { config } = useEditorConfig();
   const { showEditorReviewButton, requestEditorReview } = useReviewPrompt();
-  const { fs } = useApi();
+  const { fs } = useApi(conversationScope?.workspaceThreadId);
   const { register, unregister } = useSessionRegistryActions();
   const navigation = useNavigation();
   const extendedColors = colors as typeof colors & {
@@ -320,8 +321,24 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight }: Plugi
   const editorSelection = extendedColors.accent?.subtle ?? colors.bg.raised;
   const editorActiveLine = extendedColors.bg?.overlay ?? colors.bg.raised;
 
-  const [tabs, setTabs] = useState<EditorTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const scopeKey = conversationScope?.key ?? "";
+  const [saved] = useState(() => scopeKey ? getToolRecords(scopeKey)?.editor : undefined);
+  const [tabs, setTabs] = useState<EditorTab[]>(() => (saved?.tabs ?? []).map(file => {
+    const draft = getScopedEditorDraft(scopeKey, file.id);
+    return { ...file, lastSavedContent: draft?.base ?? "", isDirty: !!draft,
+      isSaving: false, isLoading: !draft, isDeleted: false, saveError: null, loadError: null };
+  }));
+  const [activeTabId, setActiveTabId] = useState<string | null>(
+    saved?.tabs.some(file => file.id === saved.activeId) ? saved.activeId : saved?.tabs[0]?.id ?? null,
+  );
+  const restoredUnloaded = useRef(new Set(tabs.filter(tab => tab.isLoading).map(tab => tab.id)));
+  useEffect(() => {
+    if (!conversationScope) return;
+    saveToolRecords(conversationScope, { editor: {
+      tabs: tabs.filter(tab => !tab.isDeleted).map(({ id, title, path }) => ({ id, title, path })),
+      activeId: activeTabId,
+    } });
+  }, [activeTabId, conversationScope, tabs]);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [showReplace, setShowReplace] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -332,7 +349,11 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight }: Plugi
   const tabsRef = useRef<EditorTab[]>([]);
   const saveTimeoutsRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const webViewRef = useRef<WebView | null>(null);
-  const webViewContentRef = useRef<Record<string, string>>({});
+  const [initialContents] = useState(() => Object.fromEntries(tabs.flatMap(tab => {
+    const draft = getScopedEditorDraft(scopeKey, tab.id);
+    return draft ? [[tab.id, draft.content]] : [];
+  })));
+  const webViewContentRef = useRef<Record<string, string>>(initialContents);
   const keyboardHeightSV = useSharedValue(0);
 
   useKeyboardHandler(
@@ -377,6 +398,8 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight }: Plugi
     const closingTab = tabsRef.current.find((tab) => tab.id === tabId);
     clearSaveTimer(tabId);
     delete webViewContentRef.current[tabId];
+    setScopedEditorDraft(scopeKey, tabId);
+    restoredUnloaded.current.delete(tabId);
     if (closingTab) {
       fireData("editor", "close", { path: closingTab.path });
     }
@@ -397,7 +420,7 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight }: Plugi
       });
       return next;
     });
-  }, [clearSaveTimer, fireData]);
+  }, [clearSaveTimer, fireData, scopeKey]);
 
   const saveTabContent = useCallback(async (tabId: string) => {
     const targetTab = tabsRef.current.find((tab) => tab.id === tabId);
@@ -416,6 +439,8 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight }: Plugi
 
     try {
       await fs.write(targetTab.path, snapshot, "utf8", undefined, { source: "editor" });
+      const latest = webViewContentRef.current[tabId] ?? snapshot;
+      setScopedEditorDraft(scopeKey, tabId, latest !== snapshot ? { base: snapshot, content: latest } : undefined);
       setTabs((prev) =>
         prev.map((tab) => {
           if (tab.id !== tabId) {
@@ -442,7 +467,7 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight }: Plugi
         )
       );
     }
-  }, [fs]);
+  }, [fs, scopeKey]);
 
   const scheduleSave = useCallback((tabId: string) => {
     clearSaveTimer(tabId);
@@ -476,6 +501,8 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight }: Plugi
 
     const shouldScheduleSave = content !== currentTab.lastSavedContent;
     webViewContentRef.current[tabId] = content;
+    setScopedEditorDraft(scopeKey, tabId, shouldScheduleSave
+      ? { base: currentTab.lastSavedContent, content } : undefined);
 
     setTabs((prev) =>
       prev.map((tab) => {
@@ -496,7 +523,7 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight }: Plugi
     } else {
       clearSaveTimer(tabId);
     }
-  }, [clearSaveTimer, config.autoSave, scheduleSave]);
+  }, [clearSaveTimer, config.autoSave, scheduleSave, scopeKey]);
 
   const openFile = useCallback(async (filePath: string) => {
     const existingTab = tabsRef.current.find((tab) => tab.path === filePath);
@@ -643,6 +670,22 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight }: Plugi
       `);
     }
   }, [activeTabId, config.wrapLines, fs]);
+
+  useEffect(() => {
+    if (!isActive || toolRecordRequest?.tool !== "editor" || toolRecordRequest.scope.key !== scopeKey) return;
+    if (tabs.some(tab => tab.id === toolRecordRequest.id)) setActiveTabId(toolRecordRequest.id);
+    setToolRecordRequest(null);
+  }, [isActive, scopeKey, setToolRecordRequest, tabs, toolRecordRequest]);
+
+  const activeRestoredFile = tabs.find(tab => tab.id === activeTabId)?.path;
+  useEffect(() => {
+    if (!isActive || !activeTabId || !activeRestoredFile || !restoredUnloaded.current.delete(activeTabId)) return;
+    void reloadTabFromDisk(activeTabId, activeRestoredFile).catch(error => {
+      const message = error instanceof Error ? error.message : String(error);
+      setTabs(previous => previous.map(tab => tab.id === activeTabId
+        ? { ...tab, isLoading: false, loadError: message } : tab));
+    });
+  }, [activeRestoredFile, activeTabId, isActive, reloadTabFromDisk]);
 
   const controller = useMemo(() => ({
     openFile,
@@ -1100,6 +1143,7 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight }: Plugi
     >
       <Header
         title={activeTab?.title || t('nav.editor')}
+        titleMenuTabs={{ items: tabs, activeId: activeTabId ?? undefined, onPress: setActiveTabId, onClose: closeTab }}
         colors={colors}
         showBottomBorder={!!activeTab && !isSearchOpen}
         rightAccessoryWidth={showEditorReviewButton ? 172 : 100}

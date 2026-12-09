@@ -439,7 +439,7 @@ function ExplorerPanel({ instanceId, isActive }: PluginPanelProps) {
 
   const { status, capabilities } = useConnection();
   const { fs } = useApi();
-  const { openTab } = usePlugins();
+  const { openTab, explorerLink, consumeExplorerLink } = usePlugins();
   const isConnected = status === 'connected';
 
   const [currentPath, setCurrentPath] = useState('.');
@@ -966,6 +966,40 @@ function ExplorerPanel({ instanceId, isActive }: PluginPanelProps) {
     });
     return () => unregister('explorer');
   }, [reconnectRefreshExplorer, register, unregister]);
+
+  const { stat: statPath } = fs;
+  useEffect(() => {
+    if (!isActive || !isConnected || !explorerLink) return;
+    let cancelled = false;
+    const { id, path, locate } = explorerLink;
+    void statPath(path).then(async stat => {
+      if (cancelled) return;
+      const normalized = stat.path || path;
+      if (stat.type === 'directory') {
+        setCurrentPath(normalized);
+        setSelectedItem(null);
+        return;
+      }
+      if (!locate && !stat.isBinary) {
+        consumeExplorerLink(id);
+        openTab('editor');
+        void gPI.editor.openFile(normalized).catch(error => {
+          Alert.alert(t('common.error'), error.message || t('aiPanel.linkOpenFailed'));
+        });
+        return;
+      }
+      const slash = normalized.lastIndexOf('/');
+      setCurrentPath(slash > 0 ? normalized.slice(0, slash) : '.');
+      setSelectedItem({ type: 'file', name: normalized.slice(slash + 1), size: stat.size, mtime: stat.mtime });
+      setSelectedItemPathOverride(normalized);
+      setSelectedItemIsBinary(stat.isBinary ?? null);
+    }).catch(error => {
+      if (!cancelled) Alert.alert(t('common.error'), error.message || t('aiPanel.linkOpenFailed'));
+    }).finally(() => {
+      if (!cancelled) consumeExplorerLink(id);
+    });
+    return () => { cancelled = true; };
+  }, [consumeExplorerLink, explorerLink, isActive, isConnected, openTab, statPath, t]);
 
   const navigateUp = useCallback(() => {
     if (currentPath === '.' || currentPath === '') return;

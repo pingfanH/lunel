@@ -1,3 +1,4 @@
+import ChatLinkMenu from "@/components/ChatLinkMenu";
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, {
   createContext,
@@ -6,9 +7,11 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import { logger } from '@/lib/logger';
+import type { ConversationToolScope, RecordedTool, ToolRecordRequest } from './conversationTools';
 import { pluginRegistry } from './registry';
 import { innerApi } from './innerApi';
 import {
@@ -37,6 +40,18 @@ interface PluginContextType {
 
   // Tab management
   openTab: (pluginId: string, state?: any) => string;
+  openBrowserLink: (url: string) => void;
+  conversationScope: ConversationToolScope | null;
+  setConversationScope: (scope: ConversationToolScope | null) => void;
+  allToolRecords: RecordedTool | null;
+  showAllToolRecords: (tool: RecordedTool) => void;
+  toolRecordRequest: ToolRecordRequest | null;
+  setToolRecordRequest: (record: ToolRecordRequest | null) => void;
+  showChatLink: (url: string) => void;
+  explorerLink: { id: number; path: string; locate: boolean } | null;
+  consumeExplorerLink: (id: number) => void;
+  browserLink: { id: number; url: string; scope: string | null } | null;
+  consumeBrowserLink: (id: number) => void;
   closeTab: (instanceId: string) => boolean;
   setActiveTab: (instanceId: string) => void;
   getActiveTab: () => PluginInstance | undefined;
@@ -74,6 +89,18 @@ function generateInstanceId(): string {
 
 export function PluginProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
+  const [browserLink, setBrowserLink] = useState<{ id: number; url: string; scope: string | null } | null>(null);
+  const [conversationScope, setConversationScope] = useState<ConversationToolScope | null>(null);
+  const [allToolRecords, setAllToolRecords] = useState<RecordedTool | null>(null);
+  const [toolRecordRequest, setToolRecordRequest] = useState<ToolRecordRequest | null>(null);
+  const showAllToolRecords = useCallback((tool: RecordedTool) => {
+    setToolRecordRequest(null);
+    setAllToolRecords(tool);
+  }, []);
+  const browserLinkId = useRef(0);
+  const [chatLink, setChatLink] = useState<string | null>(null);
+  const [explorerLink, setExplorerLink] = useState<{ id: number; path: string; locate: boolean } | null>(null);
+  const explorerLinkId = useRef(0);
   const [openTabs, setOpenTabs] = useState<PluginInstance[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>('');
   const [bottomBarConfig, setBottomBarConfig] = useState<BottomBarConfig>(DEFAULT_BOTTOM_BAR_CONFIG);
@@ -218,6 +245,7 @@ export function PluginProvider({ children }: { children: ReactNode }) {
       return '';
     }
 
+    setAllToolRecords(null);
     // Check if instance already exists - always single instance per plugin
     const existingTab = openTabs.find(t => t.pluginId === pluginId);
     if (existingTab) {
@@ -243,6 +271,25 @@ export function PluginProvider({ children }: { children: ReactNode }) {
     setTimeout(() => innerApi.refreshBottomBar(), 0);
     return newTab.id;
   }, [openTabs]);
+
+  const openBrowserLink = useCallback((url: string) => {
+    if (!/^https?:\/\//i.test(url)) return;
+    setBrowserLink({ id: ++browserLinkId.current, url, scope: conversationScope?.key ?? null });
+    openTab('browser');
+  }, [conversationScope?.key, openTab]);
+
+  const consumeBrowserLink = useCallback((id: number) => {
+    setBrowserLink(link => link?.id === id ? null : link);
+  }, []);
+
+  const openExplorerLink = useCallback((path: string, locate: boolean) => {
+    setExplorerLink({ id: ++explorerLinkId.current, path, locate });
+    openTab('explorer');
+  }, [openTab]);
+
+  const consumeExplorerLink = useCallback((id: number) => {
+    setExplorerLink(link => link?.id === id ? null : link);
+  }, []);
 
   // Close a tab
   const closeTab = useCallback((instanceId: string): boolean => {
@@ -275,6 +322,7 @@ export function PluginProvider({ children }: { children: ReactNode }) {
   const setActiveTab = useCallback((instanceId: string) => {
     const tab = openTabs.find(t => t.id === instanceId);
     if (tab) {
+      setAllToolRecords(null);
       setActiveTabId(instanceId);
       logger.info('plugins', 'active tab changed', { instanceId, pluginId: tab.pluginId });
       // Refresh bottom bar after state change
@@ -348,6 +396,18 @@ export function PluginProvider({ children }: { children: ReactNode }) {
     openTabs,
     activeTabId,
     openTab,
+    openBrowserLink,
+    conversationScope,
+    setConversationScope,
+    allToolRecords,
+    showAllToolRecords,
+    toolRecordRequest,
+    setToolRecordRequest,
+    showChatLink: setChatLink,
+    explorerLink,
+    consumeExplorerLink,
+    browserLink,
+    consumeBrowserLink,
     closeTab,
     setActiveTab,
     getActiveTab,
@@ -364,6 +424,8 @@ export function PluginProvider({ children }: { children: ReactNode }) {
   return (
     <PluginContext.Provider value={value}>
       {children}
+      {chatLink && <ChatLinkMenu key={chatLink} link={chatLink} onClose={() => setChatLink(null)}
+        open={openBrowserLink} openFile={openExplorerLink} />}
     </PluginContext.Provider>
   );
 }

@@ -1,3 +1,5 @@
+import { WorkspaceTitle, useWorkspaceTitleTool } from "./WorkspaceTitle";
+import { useTranslation } from "react-i18next";
 import { ThemeColors, typography } from "@/constants/themes";
 import { usePlugins } from "@/plugins/context";
 import { DrawerActions, useNavigation } from "@react-navigation/native";
@@ -37,6 +39,12 @@ export interface BaseTab {
 interface HeaderProps<T extends BaseTab> {
   // Optional title for simple headers (without tabs)
   title?: string;
+  titleMenuTabs?: {
+    items: readonly BaseTab[];
+    activeId?: string;
+    onPress: (id: string) => void;
+    onClose?: (id: string) => void;
+  };
   leftAccessory?: React.ReactNode;
   rightAccessory?: React.ReactNode;
   rightAccessoryWidth?: number;
@@ -79,6 +87,7 @@ const defaultGetTabWidth = (count: number): number => {
 
 function Header<T extends BaseTab>({
   title,
+  titleMenuTabs,
   leftAccessory,
   rightAccessory,
   rightAccessoryWidth = 45,
@@ -94,6 +103,8 @@ function Header<T extends BaseTab>({
   getTabWidth = defaultGetTabWidth,
 }: HeaderProps<T>) {
   const navigation = useNavigation();
+  const { t } = useTranslation();
+  const tool = useWorkspaceTitleTool();
   const { setDrawerContentVariant } = usePlugins();
   const { top: topInset } = useSafeAreaInsets();
   const openDrawer = () => {
@@ -203,6 +214,42 @@ function Header<T extends BaseTab>({
 
   const spacer = <View style={{ height: headerHeight }} />;
 
+  if (tool && !onBack) {
+    const currentTitle = tabs?.find(tab => tab.id === activeTabId)?.title || title || t("nav." + tool);
+    return (
+      <>
+        {spacer}
+        <View style={headerStyle} pointerEvents="box-none">
+          <View style={headerBarStyle}>
+            <View style={styles.workspaceRow}>
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel={t("themeSettings.chatSkinOpenSidebar")}
+                onPress={openDrawerWithHaptic} style={styles.menuButton}>
+                <HamburgerIcon color={colors.fg.default} />
+              </TouchableOpacity>
+              {leftAccessory}
+              <WorkspaceTitle title={currentTitle} style={styles.workspaceTitle}
+                tabs={tool === "ai" ? undefined : titleMenuTabs?.items ?? tabs}
+                activeTabId={titleMenuTabs?.activeId ?? activeTabId}
+                onTabPress={titleMenuTabs?.onPress ?? onTabPress}
+                onTabClose={titleMenuTabs?.onClose ?? onTabClose}>
+                <Text style={[styles.title, { color: colors.fg.default }]} numberOfLines={1}>
+                  {currentTitle}
+                </Text>
+              </WorkspaceTitle>
+              {onNewTab && (
+                <TouchableOpacity accessibilityRole="button" accessibilityLabel={t("common.add")}
+                  onPress={() => { triggerLightHaptic(); onNewTab(); }} style={styles.menuButton}>
+                  <Plus size={21} color={colors.fg.muted} />
+                </TouchableOpacity>
+              )}
+              {rightAccessory ? <View style={styles.rightAccessory}>{rightAccessory}</View> : null}
+            </View>
+          </View>
+        </View>
+      </>
+    );
+  }
+
   // Simple header (no tabs)
   if (!tabs || tabs.length === 0) {
     return (
@@ -286,6 +333,8 @@ function Header<T extends BaseTab>({
 }
 
 const styles = StyleSheet.create({
+  workspaceRow: { flexDirection: "row", alignItems: "center" },
+  workspaceTitle: { flex: 1, minWidth: 0, minHeight: 43, justifyContent: "center" },
   headerWrapper: {
     position: "absolute",
     top: 0,

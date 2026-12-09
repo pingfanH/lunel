@@ -20,15 +20,16 @@ import {
 
 
 export default function WorkspaceScreen() {
-  const { colors } = useTheme();
+  const { colors, chatSkin } = useTheme();
   const { isLoading, openTab, openTabs, activeTabId, setActiveTab } = usePlugins();
   const { registry } = useSessionRegistry();
-  const { status, sessionState, error, isReconnecting, interactionBlockReason, disconnect } = useConnection();
+  const { status, sessionState, error, isReconnecting, interactionBlockReason, disconnect, pocketServer } = useConnection();
   const router = useRouter();
   const drawerStatus = useDrawerStatus();
   const { t } = useTranslation();
 
   const [bottomBarHeight, setBottomBarHeight] = useState(0);
+  const pocketInitialized = useRef<string | null>(null);
   const prevSessionStateRef = useRef(sessionState);
   const reconnectAttemptVisibleRef = useRef(false);
   const reconnectFailureAlertVisibleRef = useRef(false);
@@ -36,6 +37,19 @@ export default function WorkspaceScreen() {
   const shouldRefreshAfterReconnectRef = useRef(false);
   const hasConnectedOnceRef = useRef(false);
   const showConnectionNotice = status === "connecting" || isReconnecting || interactionBlockReason !== null;
+
+  useEffect(() => {
+    if (!pocketServer) {
+      pocketInitialized.current = null;
+      return;
+    }
+    if (isLoading || pocketInitialized.current === pocketServer) return;
+    const aiTab = openTabs.find(tab => tab.pluginId === "ai");
+    if (aiTab) {
+      pocketInitialized.current = pocketServer;
+      setActiveTab(aiTab.id);
+    }
+  }, [pocketServer, isLoading, openTabs, setActiveTab]);
 
   const handleGoHome = useCallback(() => {
     logger.info("workspace", "navigating back to auth after disconnect");
@@ -201,13 +215,13 @@ export default function WorkspaceScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg.base }}>
-      <PluginRenderer paddingBottom={0} bottomBarHeight={bottomBarHeight} />
-      <View onLayout={(e) => setBottomBarHeight(e.nativeEvent.layout.height)}>
+      <PluginRenderer paddingBottom={0} bottomBarHeight={chatSkin === "gpt" ? 0 : bottomBarHeight} />
+      {chatSkin !== "gpt" && <View onLayout={(e) => setBottomBarHeight(e.nativeEvent.layout.height)}>
         <PluginBottomBar
           openTab={openTab}
           setActiveTab={setActiveTab}
         />
-      </View>
+      </View>}
       {showConnectionNotice ? (
         <View
           pointerEvents="none"

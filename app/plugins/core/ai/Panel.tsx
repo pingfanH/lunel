@@ -1,4 +1,5 @@
 import Header, { BaseTab, useHeaderHeight } from "@/components/Header";
+import ChatSkinHeader from "@/components/ChatSkinHeader";
 import { useTranslation } from "react-i18next";
 import i18n from "@/lib/i18n";
 import InfoSheet from "@/components/InfoSheet";
@@ -12,11 +13,16 @@ import { useTheme } from "@/contexts/ThemeContext";
 import { typography } from "@/constants/themes";
 import { useConnection } from "@/contexts/ConnectionContext";
 import { useEditorConfig } from "@/contexts/EditorContext";
-import { useAI } from "@/hooks/useAI";
+import { PromptOutcomeUnknownError, useAI } from "@/hooks/useAI";
 import { useApi } from "@/hooks/useApi";
 import { logger } from "@/lib/logger";
-import type { AIEvent, AISession, AIMessage, AIPart, AIAgent, AIProvider, AIModel, AIPermission, AIQuestion, AIFileAttachment, ModelRef, PermissionResponse, AiBackend, CodexPromptOptions } from "./types";
-import Markdown from "./Markdown";
+import type { AIEvent, AISession, AIMessage, AIPart, AIAgent, AIProvider, AIModel, AIPermission, AIQuestion, AIFileAttachment, ModelRef, PermissionResponse, AiBackend, CodexPromptOptions, CodexSkill, CodexGoal } from "./types";
+import Markdown, { PlainTextLinks } from "./Markdown";
+import { copyComposerAttachments, getComposerDraft, moveComposerDraft, updateComposerDraft, useComposerDrafts, type ComposerDraft } from "./composerDrafts";
+import CodexComposerMenu, { parseCodexCommand, suggestCodexCommands } from "./CodexComposerMenu";
+import { usePlugins } from "@/plugins/context";
+import { moveToolRecords } from "../../conversationTools";
+import TurnOptionsPopover, { type TurnPermissionOption } from "./TurnOptionsPopover";
 import ToolCall from "./ToolCall";
 import FileChange from "./FileChange";
 import {
@@ -29,9 +35,11 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Dimensions,
   Image,
   Keyboard,
+  type LayoutChangeEvent,
   Modal,
   Platform,
   Pressable,
@@ -40,8 +48,10 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { notifyAgentEvent } from "@/lib/notifications";
+import { consumePendingPocketSession, pocketConnectionLabel } from "@/lib/pocket-connections";
 import { Gesture, GestureDetector, GestureHandlerRootView, ScrollView, TouchableOpacity } from "react-native-gesture-handler";
-import { FlashList } from "@shopify/flash-list";
+import { FlashList, type FlashListRef } from "@shopify/flash-list";
 import Animated, {
   Easing,
   ZoomIn,
@@ -56,6 +66,7 @@ import Animated, {
 } from "react-native-reanimated";
 import { useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
 import * as Clipboard from "expo-clipboard";
+import { randomUUID } from "expo-crypto";
 import * as FileSystem from "expo-file-system/legacy";
 import * as Haptics from "expo-haptics";
 import * as ImagePicker from "expo-image-picker";
@@ -83,10 +94,16 @@ const AI_READING_LETTER_SPACING = 0.12;
 const AI_IMAGE_PREVIEW_MAX_WIDTH = 250;
 const AI_IMAGE_PREVIEW_MAX_HEIGHT = 320;
 const FILE_MENTION_RESULT_LIMIT = 10;
+const CHAT_SKIN_SEND_COLOR = "#2D66BE";
+const POCKET_IMAGE_LIMIT = 4;
+const POCKET_IMAGE_TYPE = /^image\/(?:jpeg|png|webp)$/;
+const TEXT_ATTACHMENT_LIMIT = 64 * 1024;
 
 // Session tab interface
 interface AITab extends BaseTab {
   sessionId?: string;
+  model?: string;
+  reasoningEffort?: string;
   backend: "opencode" | "codex";
   updatedAt?: number;
 }
@@ -100,7 +117,22 @@ const DEFAULT_CODEX_AGENTS: { id: string; name: string; icon?: React.ComponentTy
   { id: "plan", name: "Plan", icon: MapIcon },
 ];
 
-type ComposerSheet = "configure" | "tune" | null;
+interface LocalPromptAttempt {
+  bucketId: string;
+  message: AIMessage;
+  draftKey: string;
+  draftText: string;
+  attachments: AIFileAttachment[];
+  taggedFiles: { path: string; name: string }[];
+  skills: CodexSkill[];
+}
+
+type MessageListItem =
+  | { type: "message"; data: AIMessage }
+  | { type: "error"; data: string; id: string }
+  | { type: "thinking"; id: string; label: string };
+
+type ComposerSheet = "configure" | "tune" | "popover" | null;
 
 const BUTTON_LABEL_MAX_CHARS = 12;
 
@@ -196,7 +228,7 @@ function isAiStatusRunning(status: unknown): boolean {
   const statusObj = status && typeof status === "object" ? status as Record<string, unknown> : null;
   const statusType = typeof statusObj?.type === "string" ? statusObj.type : typeof status === "string" ? status : "";
   const normalized = statusType.toLowerCase();
-  return normalized === "busy" || normalized === "running" || normalized === "working";
+  return normalized === "busy" || normalized === "running" || normalized === "working" || normalized === "active";
 }
 
 function sortTabsByUpdatedAt(tabs: AITab[]): AITab[] {
@@ -242,6 +274,8 @@ function mergeSessionTabs(existingTabs: AITab[], incomingSessions: AISession[]):
       sessionId: session.id,
       backend,
       title: nextTitle,
+      model: "model" in session ? session.model : existing?.model,
+      reasoningEffort: "reasoningEffort" in session ? session.reasoningEffort : existing?.reasoningEffort,
       // Keep local ordering stable for existing tabs. We only move a tab when
       // the user sends a new prompt from that tab.
       updatedAt: existing?.updatedAt
@@ -261,15 +295,7 @@ function reconcileSessionTabs(existingTabs: AITab[], incomingSessions: AISession
 }
 
 function sameMessagesShape(a: AIMessage[] | undefined, b: AIMessage[]): boolean {
-  if (!a) return false;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    const left = a[i];
-    const right = b[i];
-    if (left.id !== right.id) return false;
-    if ((left.parts?.length || 0) !== (right.parts?.length || 0)) return false;
-  }
-  return true;
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 function mergeMessagePartsPreservingRichState(existingParts: AIPart[] = [], incomingParts: AIPart[] = []): AIPart[] {
@@ -556,35 +582,73 @@ function TextPartView({ part, isUser }: { part: AIPart; isUser: boolean }) {
   return <Markdown>{text}</Markdown>;
 }
 
+const PendingAttachmentPreview = memo(function PendingAttachmentPreview({ attachment, onRemove }: {
+  attachment: AIFileAttachment;
+  onRemove: (url: string) => void;
+}) {
+  const { colors, fonts } = useTheme();
+  const { t } = useTranslation();
+  const [previewing, setPreviewing] = useState(false);
+  const source = useMemo(() => ({ uri: attachment.url }), [attachment.url]);
+  const image = attachment.mime.startsWith("image/");
+  const name = attachment.filename || t("aiPanel.attachment");
+
+  return (
+    <View style={styles.attachmentPreview}>
+      {image ? (
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityLabel={t("aiPanel.previewAttachment", { name })}
+          onPress={() => setPreviewing(true)}
+          activeOpacity={0.85}
+        >
+          <Image source={source} fadeDuration={0} resizeMode="cover" style={[styles.attachmentThumbnail, { backgroundColor: colors.bg.elevated }]} />
+        </TouchableOpacity>
+      ) : (
+        <View style={[styles.attachmentFile, { backgroundColor: colors.bg.elevated }]}>
+          <File size={18} color={colors.fg.muted} />
+          <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.fg.default, fontFamily: fonts.sans.regular }}>{name}</Text>
+        </View>
+      )}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={t("aiPanel.removeAttachment", { name })}
+        onPress={() => onRemove(attachment.url)}
+        hitSlop={4}
+        style={({ pressed }) => [styles.removeAttachment, {
+          backgroundColor: colors.bg.base, opacity: pressed ? 0.75 : 1,
+        }]}
+      >
+        <X size={16} color={colors.fg.default} strokeWidth={2.2} />
+      </Pressable>
+      {image && previewing && <MediaViewer visible imageUri={attachment.url} onClose={() => setPreviewing(false)} />}
+    </View>
+  );
+});
+
 function FilePartView({ part, enforceBottomSpacing = false }: { part: AIPart; enforceBottomSpacing?: boolean }) {
-  const { colors, radius } = useTheme();
+  const { colors, fonts, radius } = useTheme();
   const { t } = useTranslation();
   const mime = typeof part.mime === "string" ? part.mime : "";
   const url = typeof part.url === "string" ? part.url : "";
   const filename = typeof part.filename === "string" ? part.filename : t('aiPanel.attachment');
   const isImage = mime.startsWith("image/") && url.length > 0;
   const [fullscreen, setFullscreen] = useState(false);
+  const source = useMemo(() => ({ uri: url, headers: part.headers }), [url, part.headers]);
   const [imagePreviewSize, setImagePreviewSize] = useState<{ width: number; height: number } | null>(null);
 
   const updateImagePreviewSize = useCallback((sourceWidth: number, sourceHeight: number) => {
     if (sourceWidth <= 0 || sourceHeight <= 0) return;
 
     const scale = Math.min(AI_IMAGE_PREVIEW_MAX_WIDTH / sourceWidth, AI_IMAGE_PREVIEW_MAX_HEIGHT / sourceHeight);
-    setImagePreviewSize({
-      width: Math.round(sourceWidth * scale),
-      height: Math.round(sourceHeight * scale),
-    });
+    const width = Math.round(sourceWidth * scale);
+    const height = Math.round(sourceHeight * scale);
+    setImagePreviewSize(current => current?.width === width && current.height === height ? current : { width, height });
   }, []);
 
   useEffect(() => {
-    if (!isImage) return;
     setImagePreviewSize(null);
-    Image.getSize(
-      url,
-      (sourceWidth, sourceHeight) => updateImagePreviewSize(sourceWidth, sourceHeight),
-      () => {}
-    );
-  }, [isImage, updateImagePreviewSize, url]);
+  }, [url]);
 
   const handleImageLoad = useCallback((event: { nativeEvent: { source?: { width?: number; height?: number } } }) => {
     const source = event.nativeEvent.source;
@@ -599,7 +663,8 @@ function FilePartView({ part, enforceBottomSpacing = false }: { part: AIPart; en
         <View style={{ marginTop: 4, marginBottom: enforceBottomSpacing ? 4 : 0 }}>
           <TouchableOpacity onPress={() => setFullscreen(true)} activeOpacity={0.8}>
             <Image
-              source={{ uri: url }}
+              source={source}
+              fadeDuration={0}
               style={{
                 width: imagePreviewSize?.width ?? AI_IMAGE_PREVIEW_MAX_WIDTH,
                 height: imagePreviewSize?.height ?? AI_IMAGE_PREVIEW_MAX_HEIGHT,
@@ -614,6 +679,7 @@ function FilePartView({ part, enforceBottomSpacing = false }: { part: AIPart; en
         <MediaViewer
           visible={fullscreen}
           imageUri={url}
+          imageHeaders={part.headers}
           onClose={() => setFullscreen(false)}
         />
       </>
@@ -660,7 +726,7 @@ function UserText({ text }: { text: string }) {
       }}
       selectable
     >
-      {text}
+      <PlainTextLinks text={text} />
     </Text>
   );
 }
@@ -717,6 +783,71 @@ function PlanPartView({ part }: { part: AIPart }) {
       <View style={[styles.reasoningBody, { borderColor: colors.bg.raised, backgroundColor: colors.bg.raised, borderRadius: radius.md }]}>
         <Markdown compact>{text}</Markdown>
       </View>
+    </View>
+  );
+}
+
+function ActivityPartView({ part }: { part: AIPart }) {
+  const { colors, fonts, radius } = useTheme();
+  const [expanded, setExpanded] = useState(false);
+  const kind = String(part.activityKind || "").toLowerCase();
+  const title = deriveActivityLabelFromPart(part) || i18n.t('aiPanel.activityWorking');
+  const text = typeof part.text === "string" ? part.text.trim() : "";
+  const hasDetails = Boolean(text || part.output || part.input);
+  const state = part.state || "completed";
+  const stateColor = state === "error" ? colors.git.deleted : state === "running" ? colors.accent.default : colors.fg.subtle;
+  const isSpecial = kind === "retry" || kind === "turnfailed" || kind === "waitingapproval";
+  const preview = text.length > 160 ? `${text.slice(0, 157)}...` : text;
+
+  const detailText = useMemo(() => {
+    const values: string[] = [];
+    if (preview) values.push(preview);
+    for (const [label, value] of [["Input", part.input], ["Output", part.output]] as const) {
+      if (value === undefined) continue;
+      try {
+        const rendered = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+        if (rendered && rendered !== preview) values.push(`${label}\n${rendered}`);
+      } catch {
+        // Circular or binary payloads are not useful in the activity row.
+      }
+    }
+    return values.join("\n\n");
+  }, [part.input, part.output, preview]);
+
+  return (
+    <View style={styles.activityContainer}>
+      <TouchableOpacity
+        activeOpacity={hasDetails ? 0.7 : 1}
+        onPress={() => hasDetails && setExpanded(current => !current)}
+        style={[styles.activityRow, isSpecial && {
+          backgroundColor: `${stateColor}14`, borderColor: `${stateColor}45`, borderWidth: StyleSheet.hairlineWidth,
+          borderRadius: radius.md, paddingHorizontal: 9,
+        }]}
+      >
+        <View style={[styles.activityDot, { backgroundColor: stateColor }]} />
+        <View style={styles.activityCopy}>
+          <Text numberOfLines={2} style={[styles.activityTitle, {
+            color: state === "error" ? stateColor : colors.fg.muted, fontFamily: fonts.sans.medium,
+          }]}>
+            {title}
+          </Text>
+          {preview && isSpecial ? (
+            <Text numberOfLines={expanded ? undefined : 2} selectable style={[styles.activityPreview, {
+              color: colors.fg.subtle, fontFamily: fonts.sans.regular,
+            }]}>
+              {preview}
+            </Text>
+          ) : null}
+        </View>
+        {hasDetails ? <ChevronDown size={14} color={colors.fg.subtle} style={expanded ? { transform: [{ rotate: "180deg" }] } : undefined} /> : null}
+      </TouchableOpacity>
+      {expanded && detailText ? (
+        <View style={[styles.activityDetail, { backgroundColor: colors.bg.raised, borderRadius: radius.md }]}>
+          <Text selectable style={[styles.activityDetailText, { color: colors.fg.subtle, fontFamily: fonts.mono.regular }]}>
+            {detailText}
+          </Text>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -897,6 +1028,28 @@ function SnakeDotsLoader({
 function deriveActivityLabelFromPart(part: AIPart): string | null {
   if (part.type === "reasoning") return i18n.t('aiPanel.activityThinking');
   if (part.type === "plan") return i18n.t('aiPanel.activityPlanning');
+  if (part.type === "activity") {
+    const kind = String(part.activityKind || "").toLowerCase();
+    const labels: Record<string, string> = {
+      retry: i18n.t('aiPanel.activityRetry'),
+      contextcompaction: i18n.t('aiPanel.activityCompacting'),
+      websearch: i18n.t('aiPanel.activityWebSearch'),
+      mcptoolcall: i18n.t('aiPanel.activityCallingMcp'),
+      dynamictoolcall: i18n.t('aiPanel.activityCallingTool'),
+      functioncalloutput: i18n.t('aiPanel.activityToolResult'),
+      collabagenttoolcall: i18n.t('aiPanel.activityStartingAgent'),
+      subagentactivity: i18n.t('aiPanel.activityAgentUpdate'),
+      imagegeneration: i18n.t('aiPanel.activityGeneratingImage'),
+      imageview: i18n.t('aiPanel.activityViewingImage'),
+      sleep: i18n.t('aiPanel.activitySleep'),
+      enteredreviewmode: i18n.t('aiPanel.activityReviewing'),
+      exitedreviewmode: i18n.t('aiPanel.activityReviewDone'),
+      hookprompt: i18n.t('aiPanel.activityHook'),
+      waitingapproval: i18n.t('aiPanel.activityWaitingApproval'),
+      turnfailed: i18n.t('aiPanel.activityError'),
+    };
+    return labels[kind] ?? (part.title as string | undefined) ?? i18n.t('aiPanel.activityWorking');
+  }
   if (part.type !== "tool" && part.type !== "tool-call" && part.type !== "tool-result") return null;
 
   const inputRaw = typeof part.input === "string"
@@ -1139,6 +1292,7 @@ function buildCommandGroupLabel(parts: AIPart[]): string {
 
 function isEventDisplayPart(part: AIPart): boolean {
   if (isHiddenMetaPart(part)) return false;
+  if (part.type === "activity") return false;
   if (part.type === "reasoning" || part.type === "plan") return true;
   if (part.type === "tool" || part.type === "tool-call" || part.type === "tool-result" || part.type === "file-change") {
     return true;
@@ -1266,6 +1420,7 @@ function logMergedChatState(source: string, backend: AiBackend, originalMessages
 
 function isEventOnlyAssistantPart(part: AIPart): boolean {
   if (isHiddenMetaPart(part)) return true;
+  if (part.type === "activity") return true;
   if (part.type === "reasoning" || part.type === "plan") return true;
   if (part.type === "tool" || part.type === "tool-call" || part.type === "tool-result" || part.type === "file-change") {
     return true;
@@ -1319,22 +1474,24 @@ function mergeAssistantActivityMessages(messages: AIMessage[]): AIMessage[] {
     }
 
     const splitMessage = pendingAssistantCluster ? splitLeadingAssistantEventParts(message) : null;
-    if (splitMessage) {
-      pendingAssistantCluster = {
-        ...pendingAssistantCluster,
-        parts: [...(pendingAssistantCluster.parts || []), ...splitMessage.leading],
+    if (pendingAssistantCluster && splitMessage) {
+      const cluster: AIMessage = pendingAssistantCluster;
+      const previousCluster: AIMessage = {
+        ...cluster,
+        parts: [...(cluster.parts || []), ...splitMessage.leading],
         time: {
-          created: pendingAssistantCluster.time?.created ?? message.time?.created ?? Date.now(),
-          updated: message.time?.updated ?? pendingAssistantCluster.time?.updated ?? pendingAssistantCluster.time?.created ?? Date.now(),
+          created: cluster.time?.created ?? message.time?.created ?? Date.now(),
+          updated: message.time?.updated ?? cluster.time?.updated ?? cluster.time?.created ?? Date.now(),
         },
         metadata: {
-          ...(pendingAssistantCluster.metadata || {}),
+          ...(cluster.metadata || {}),
           mergedMessageIds: [
-            ...(((pendingAssistantCluster.metadata?.mergedMessageIds as string[] | undefined) || [])),
+            ...(((cluster.metadata?.mergedMessageIds as string[] | undefined) || [])),
             `${message.id}:leading-events`,
           ],
         },
       };
+      pendingAssistantCluster = previousCluster;
       flushPending();
       merged.push({
         ...message,
@@ -1393,6 +1550,7 @@ function MessageBubble({
   colors,
   fonts,
   radius,
+  chatSkin,
   showDetailedView,
   pendingPermission,
   onPermissionReply,
@@ -1401,10 +1559,12 @@ function MessageBubble({
   colors: any;
   fonts: any;
   radius: any;
+  chatSkin: boolean;
   showDetailedView: boolean;
   pendingPermission?: AIPermission | null;
   onPermissionReply?: (response: PermissionResponse) => void;
 }) {
+  const { t } = useTranslation();
   const isUser = message.role === "user";
   const parts = message.parts || [];
   const displayItems = useMemo(() => buildMessageDisplayItems(parts), [parts]);
@@ -1459,9 +1619,10 @@ function MessageBubble({
               activeOpacity={0.8}
               style={[
                 styles.userBubble,
+                chatSkin && styles.skinUserBubble,
                 {
                   backgroundColor: colors.bg.raised,
-                  borderRadius: 10,
+                  borderRadius: chatSkin ? 22 : 10,
                 },
               ]}
             >
@@ -1481,8 +1642,21 @@ function MessageBubble({
             </TouchableOpacity>
           )
         ))}
-        {isSending ? (
-          <PulsingDots color={colors.fg.subtle} />
+        {isSending ? <PulsingDots color={colors.fg.subtle} /> : null}
+        {localStatus === "failed" || localStatus === "outcome-unknown" ? (
+          <View style={styles.localPromptStatus}>
+            <Text accessibilityLiveRegion="polite" style={{
+              color: localStatus === "failed" ? colors.git.deleted : colors.fg.muted,
+              fontSize: 12, fontFamily: fonts.sans.medium, textAlign: "right",
+            }}>
+              {t(localStatus === "failed" ? "aiPanel.promptNotSent" : "aiPanel.promptOutcomeUnknown")}
+            </Text>
+            {localStatus === "failed" && typeof message.metadata?.sendError === "string" ? (
+              <Text selectable style={{ color: colors.fg.muted, fontSize: 12, textAlign: "right" }}>
+                {message.metadata.sendError}
+              </Text>
+            ) : null}
+          </View>
         ) : null}
       </View>
     );
@@ -1493,7 +1667,7 @@ function MessageBubble({
     <TouchableOpacity
       onLongPress={handleCopy}
       activeOpacity={1}
-      style={styles.assistantMessage}
+      style={[styles.assistantMessage, chatSkin && styles.skinAssistantMessage]}
     >
       {displayItems.map((item, i) => (
         <View
@@ -1833,6 +2007,8 @@ function MessagePartView({
       return <ReasoningPartView part={part} />;
     case "plan":
       return <PlanPartView part={part} />;
+    case "activity":
+      return <ActivityPartView part={part} />;
     case "step-start":
       return null;
     case "step-finish":
@@ -2373,9 +2549,17 @@ function parseModelOptionId(optionId: string): { providerID: string; modelID: st
   };
 }
 
+function pocketModelOptionId(model: string, options: { id: string }[]): string {
+  const exact = `codex:${model}`;
+  const withoutProvider = model.startsWith("openai/") ? `codex:${model.slice("openai/".length)}` : exact;
+  if (options.some(option => option.id === exact)) return exact;
+  return options.some(option => option.id === withoutProvider) ? withoutProvider : exact;
+}
+
 function AttachmentSheet({
   visible,
   onClose,
+  onAfterClose,
   onGallery,
   onCamera,
   onFile,
@@ -2384,6 +2568,7 @@ function AttachmentSheet({
 }: {
   visible: boolean;
   onClose: () => void;
+  onAfterClose: () => void;
   onGallery: () => void;
   onCamera: () => void;
   onFile: () => void;
@@ -2408,7 +2593,7 @@ function AttachmentSheet({
   };
 
   return (
-    <InfoSheet visible={visible} onClose={onClose} title={t('aiPanel.attachTitle')} description={t('aiPanel.attachDesc')}>
+    <InfoSheet visible={visible} onClose={onClose} onAfterClose={onAfterClose} title={t('aiPanel.attachTitle')} description={t('aiPanel.attachDesc')}>
       <ScrollView
         contentContainerStyle={{ paddingHorizontal: 0, paddingBottom: 48, gap: 12 }}
         keyboardDismissMode="on-drag"
@@ -2455,6 +2640,7 @@ function TuneSheet({
   visible,
   onClose,
   backend,
+  pocket,
   agents,
   selectedAgent,
   onAgentChange,
@@ -2465,6 +2651,7 @@ function TuneSheet({
   onSpeedChange,
   speedOptions,
   permissionMode,
+  permissionOptions,
   onPermissionChange,
   colors,
   fonts,
@@ -2472,122 +2659,80 @@ function TuneSheet({
   visible: boolean;
   onClose: () => void;
   backend: AiBackend;
+  pocket: boolean;
   agents: { id: string; name: string }[];
   selectedAgent: string;
   onAgentChange: (id: string) => void;
   reasoningEffort: string;
   onReasoningChange: (v: string) => void;
-  reasoningOptions: Array<{ id: string; label: string; description?: string }>;
+  reasoningOptions: { id: string; label: string }[];
   speed: string;
   onSpeedChange: (v: string) => void;
-  speedOptions: Array<{ id: string; label: string; description?: string }>;
+  speedOptions: { id: string; label: string }[];
   permissionMode: NonNullable<CodexPromptOptions["permissionMode"]>;
+  permissionOptions: TurnPermissionOption[];
   onPermissionChange: (v: NonNullable<CodexPromptOptions["permissionMode"]>) => void;
   colors: any;
   fonts: any;
 }) {
   const { t } = useTranslation();
-  const permissionOptions: Array<{ id: NonNullable<CodexPromptOptions["permissionMode"]>; label: string }> = [
-    { id: "default", label: t('aiPanel.permissionDefault') },
-    { id: "full-access", label: t('aiPanel.permissionFullAccess') },
-  ];
-
   const sectionStyle = { marginBottom: 20, width: "100%" as const, alignSelf: "stretch" as const };
   const sectionLabelStyle = { color: colors.fg.subtle, fontSize: 11, fontFamily: fonts.sans.medium, marginBottom: 8 };
-  const chipRowStyle = { width: "100%" as const, flexDirection: "row" as const, alignSelf: "stretch" as const };
-  const chipBase = { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 6 };
-  const renderOptionGroup = (
-    options: Array<{ id: string; label: string; description?: string }>,
+  const renderOptionGroup = <Id extends string,>(
+    label: string,
+    options: { id: Id; label: string }[],
     selectedValue: string,
-    onSelect: (value: any) => void,
+    onSelect: (value: Id) => void,
   ) => (
-    <View style={chipRowStyle}>
-      {options.map((opt, index) => {
-        const active = selectedValue === opt.id;
-        return (
-          <TouchableOpacity
-            key={opt.id}
-            onPress={() => onSelect(opt.id)}
-            activeOpacity={0.7}
-            style={[
-              chipBase,
-              {
-                flex: 1,
+    <View style={sectionStyle}>
+      <Text style={sectionLabelStyle}>{label}</Text>
+      <View style={{ flexDirection: "row", width: "100%", ...(pocket && { flexWrap: "wrap", gap: 6 }) }}>
+        {options.map((option, index) => {
+          const active = selectedValue === option.id;
+          return (
+            <TouchableOpacity
+              key={option.id}
+              onPress={() => onSelect(option.id)}
+              activeOpacity={0.7}
+              accessibilityRole="radio"
+              accessibilityState={{ selected: active }}
+              style={{
+                flex: pocket ? undefined : 1,
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                borderRadius: 6,
                 backgroundColor: active ? colors.bg.raised : "transparent",
                 alignItems: "center",
-                marginRight: index === options.length - 1 ? 0 : 6,
-              },
-            ]}
-          >
-            <Text style={{ color: active ? colors.fg.default : colors.fg.muted, fontSize: 13, fontFamily: fonts.sans.regular }}>
-              {opt.label}
-            </Text>
-          </TouchableOpacity>
-        );
-      })}
+                marginRight: pocket || index === options.length - 1 ? 0 : 6,
+              }}
+            >
+              <Text style={{ color: active ? colors.fg.default : colors.fg.muted, fontSize: 13, fontFamily: fonts.sans.regular }}>
+                {option.label}
+              </Text>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
     </View>
   );
 
   return (
-    <InfoSheet visible={visible} onClose={onClose} title={t('aiPanel.configureTitle')} description={t('aiPanel.configureDesc')}>
+    <InfoSheet visible={visible} onClose={onClose} title={t("aiPanel.configureTitle")} description={t(pocket ? "aiPanel.pocketTurnOptionsDesc" : "aiPanel.configureDesc")}>
       <ScrollView
         style={{ width: "100%" }}
         contentContainerStyle={{ paddingBottom: 48 }}
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
       >
-        <View style={{ width: "100%" }}>
-          {/* Mode */}
-          <View style={sectionStyle}>
-            <Text style={sectionLabelStyle}>{t('aiPanel.configureMode')}</Text>
-            {renderOptionGroup(
-              agents.map((agent) => ({ id: agent.id, label: agent.name })),
-              selectedAgent,
-              onAgentChange,
-            )}
-          </View>
-
-          {(backend === "codex" || backend === "opencode") && (
-            <>
-              {/* Reasoning */}
-              {reasoningOptions.length > 0 && (
-                <View style={sectionStyle}>
-                  <Text style={sectionLabelStyle}>{t('aiPanel.configureReasoning')}</Text>
-                  {renderOptionGroup(
-                    reasoningOptions.map((opt) => ({ id: opt.id, label: opt.label })),
-                    reasoningEffort,
-                    onReasoningChange,
-                  )}
-                </View>
-              )}
-
-              {/* Speed */}
-              {backend === "codex" && speedOptions.length > 1 && (
-                <View style={sectionStyle}>
-                  <Text style={sectionLabelStyle}>{t('aiPanel.configureSpeed')}</Text>
-                  {renderOptionGroup(
-                    speedOptions.map((opt) => ({ id: opt.id, label: opt.label })),
-                    speed,
-                    onSpeedChange,
-                  )}
-                </View>
-              )}
-
-              {/* Permissions */}
-              {backend === "codex" && (
-                <View style={sectionStyle}>
-                  <Text style={sectionLabelStyle}>{t('aiPanel.configurePermission')}</Text>
-                  {renderOptionGroup(
-                    permissionOptions.map((opt) => ({ id: opt.id, label: opt.label })),
-                    permissionMode,
-                    onPermissionChange,
-                  )}
-                </View>
-              )}
-
-            </>
-          )}
-        </View>
+        {!pocket && renderOptionGroup(
+          t("aiPanel.configureMode"),
+          agents.map(agent => ({ id: agent.id, label: agent.name })),
+          selectedAgent,
+          onAgentChange,
+        )}
+        {reasoningOptions.length > 0 && renderOptionGroup(t("aiPanel.configureReasoning"), reasoningOptions, reasoningEffort, onReasoningChange)}
+        {backend === "codex" && speedOptions.length > 1 && renderOptionGroup(t("aiPanel.configureSpeed"), speedOptions, speed, onSpeedChange)}
+        {backend === "codex" && renderOptionGroup(t("aiPanel.configurePermission"), permissionOptions, permissionMode, onPermissionChange)}
       </ScrollView>
     </InfoSheet>
   );
@@ -2689,10 +2834,11 @@ const AnimatedAITab = memo(
 
 export default function AIPanel({ instanceId, isActive, bottomBarHeight }: PluginPanelProps) {
   const { t } = useTranslation();
-  const { colors, radius, fonts } = useTheme();
+  const { colors, radius, fonts, chatSkin } = useTheme();
+  const isChatSkin = chatSkin === "gpt";
   const { settings } = useAppSettings();
   const headerHeight = useHeaderHeight();
-  const { status, sessionState } = useConnection();
+  const { status, sessionState, sessionCode, pocketServer, pocketWorkspaceId, activeConnectionId, capabilities, selectPocketWorkspace } = useConnection();
   const { fs } = useApi();
   const searchWorkspaceFiles = fs.searchFiles;
   const readWorkspaceFile = fs.read;
@@ -2706,6 +2852,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [pendingBackend, setPendingBackend] = useState<AiBackend | null>(null);
   const [messagesMap, setMessagesMap] = useState<Record<string, AIMessage[]>>({});
+  const [localPromptAttempts, setLocalPromptAttempts] = useState<LocalPromptAttempt[]>([]);
 
   // Config state
   const [agentsByBackend, setAgentsByBackend] = useState<Record<AiBackend, { id: string; name: string; icon?: React.ComponentType<any> }[]>>({
@@ -2726,6 +2873,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   });
   const [codexReasoningEffort, setCodexReasoningEffort] = useState<NonNullable<CodexPromptOptions["reasoningEffort"]>>("medium");
   const [codexSpeed, setCodexSpeed] = useState<string>("default");
+  const [pocketTurnOptions, setPocketTurnOptions] = useState<Record<string, CodexPromptOptions & { model?: string }>>({});
   const [codexPermissionMode, setCodexPermissionMode] = useState<NonNullable<CodexPromptOptions["permissionMode"]>>("default");
   const [providersByBackend, setProvidersByBackend] = useState<Record<AiBackend, AIProvider[]>>({
     opencode: [],
@@ -2733,21 +2881,36 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   });
 
   // UI state
-  const [inputText, setInputText] = useState("");
-  const [inputFocused, setInputFocused] = useState(false);
+  const submittingPromptRef = useRef(false);
+  const [submittingPrompt, setSubmittingPrompt] = useState(false);
+  const attachmentPicker = useRef<(() => Promise<void>) | null>(null);
   const [showAttachMenu, setShowAttachMenu] = useState(false);
-  const [pendingImage, setPendingImage] = useState<AIFileAttachment | null>(null);
-  const [pendingImageViewerVisible, setPendingImageViewerVisible] = useState(false);
   const [atMentionActive, setAtMentionActive] = useState(false);
   const [atMentionQuery, setAtMentionQuery] = useState("");
   const [workspaceFileMatches, setWorkspaceFileMatches] = useState<string[]>([]);
   const [workspaceFilesLoading, setWorkspaceFilesLoading] = useState(false);
-  const [taggedFiles, setTaggedFiles] = useState<{ path: string; name: string }[]>([]);
   const [streamingBySession, setStreamingBySession] = useState<Record<string, true>>({});
+  const [sessionStatuses, setSessionStatuses] = useState<
+    Record<string, "running" | "completed" | "error">
+  >({});
+  const sessionStatusesRef = useRef<Record<string, "running" | "completed" | "error">>({});
   const [stoppingBySession, setStoppingBySession] = useState<Record<string, true>>({});
   const [pendingPermission, setPendingPermission] = useState<AIPermission | null>(null);
   const [pendingQuestion, setPendingQuestion] = useState<AIQuestion | null>(null);
   const [activeSheet, setActiveSheet] = useState<ComposerSheet>(null);
+  const [popoverPage, setPopoverPage] = useState<"reasoning" | "models" | "permissions">("reasoning");
+  const [skillsOpen, setSkillsOpen] = useState(false);
+  const [composerFocused, setComposerFocused] = useState(false);
+  const [skillCatalog, setSkillCatalog] = useState<{ rows: CodexSkill[]; notice?: string }>({ rows: [] });
+  const closeComposerSheet = useCallback(() => {
+    setActiveSheet(null);
+    setPopoverPage("reasoning");
+  }, []);
+  useEffect(() => {
+    if (!isActive || isDrawerOpen || !isChatSkin) {
+      setActiveSheet(current => current === "popover" ? null : current);
+    }
+  }, [isActive, isDrawerOpen, isChatSkin]);
   const [backendPickerVisible, setBackendPickerVisible] = useState(false);
   const [inputHeight, setInputHeight] = useState(52);
   const [composerHeight, setComposerHeight] = useState(104);
@@ -2793,23 +2956,33 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   const recordingRef = useRef<Audio.Recording | null>(null);
   const latestVoiceLevelRef = useRef(VOICE_WAVE_IDLE_LEVEL);
   const voiceWaveIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const messagesListRef = useRef<FlashList<any>>(null);
+  const messagesListRef = useRef<FlashListRef<MessageListItem>>(null);
   const messagesMapRef = useRef<Record<string, AIMessage[]>>({});
   const streamingBySessionRef = useRef<Record<string, true>>({});
   const stoppingSessionIdsRef = useRef<Set<string>>(new Set());
   const codexFinalSyncInFlightRef = useRef<Set<string>>(new Set());
   const isNearBottomRef = useRef(true);
-  const autoFollowRef = useRef(true);
+  const keepBottomOnResizeRef = useRef(true);
   const userDraggingMessagesRef = useRef(false);
   const prevStreamingRef = useRef(false);
   const contentHeightRef = useRef(0);
   const listViewportHeightRef = useRef(0);
+  const pendingHistoryOffsetRef = useRef<number | null>(null);
   const lastContentHeightRef = useRef(0);
   const scrollFrameRef = useRef<number | null>(null);
   const scrollCorrectionFrameRef = useRef<number | null>(null);
-  const refreshSessionMessagesRef = useRef<(sessionId: string, backend: AiBackend, force?: boolean) => Promise<void>>(
+  const refreshSessionMessagesRef = useRef<(sessionId: string, backend: AiBackend, force?: boolean, background?: boolean) => Promise<void>>(
     async () => {}
   );
+  const messageRefreshInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const queuedMessageRefreshRef = useRef<Map<string, { force: boolean; background: boolean }>>(new Map());
+  // A slow request must never overwrite a newer history snapshot.  The
+  // Pocket API is polled, so two refreshes can overlap while a phone wakes
+  // from background or the user returns to a cached tab.
+  const messageSyncVersionRef = useRef<Record<string, number>>({});
+  const previousDrawerStatusRef = useRef(drawerStatus);
+  const pocketRefreshFailuresRef = useRef<Record<string, number>>({});
+  const generalRefreshFailuresRef = useRef<Record<string, number>>({});
   const deletedSessionKeysRef = useRef<Set<string>>(new Set());
   const clearScheduledScroll = useCallback(() => {
     if (scrollFrameRef.current != null) {
@@ -2825,24 +2998,30 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     const viewportHeight = listViewportHeightRef.current;
     return Math.max(0, contentHeightRef.current - viewportHeight);
   }, []);
-  const scrollToLatest = useCallback((animated: boolean, correctAfterScroll = false) => {
+  const scheduleMessageScroll = useCallback((getOffset: () => number, animated: boolean, correctAfterScroll: boolean) => {
     clearScheduledScroll();
     scrollFrameRef.current = requestAnimationFrame(() => {
       scrollFrameRef.current = null;
-      const offset = getBottomScrollOffset();
-      messagesListRef.current?.scrollToOffset({ offset, animated });
+      messagesListRef.current?.scrollToOffset({ offset: getOffset(), animated });
       if (!correctAfterScroll) return;
       // Correct any late list re-measure without kicking off a second animation.
       scrollCorrectionFrameRef.current = requestAnimationFrame(() => {
         scrollCorrectionFrameRef.current = null;
-        messagesListRef.current?.scrollToOffset({ offset: getBottomScrollOffset(), animated: false });
+        messagesListRef.current?.scrollToOffset({ offset: getOffset(), animated: false });
       });
     });
-  }, [clearScheduledScroll, getBottomScrollOffset]);
+  }, [clearScheduledScroll]);
+  const scrollToLatest = useCallback((animated: boolean, correctAfterScroll = false) => {
+    pendingHistoryOffsetRef.current = null;
+    scheduleMessageScroll(getBottomScrollOffset, animated, correctAfterScroll);
+  }, [getBottomScrollOffset, scheduleMessageScroll]);
   const tabs = useMemo(() => sortTabsByUpdatedAt([...sessionTabs, ...draftTabs]), [sessionTabs, draftTabs]);
   const activeSessionId = useMemo(() => {
     return tabs.find((t) => t.id === activeTabId)?.sessionId || null;
   }, [tabs, activeTabId]);
+  useEffect(() => {
+    if (pocketServer && activeSessionId) selectPocketWorkspace(activeSessionId);
+  }, [activeSessionId, pocketServer, selectPocketWorkspace]);
   const isAnySessionStreaming = useMemo(
     () => Object.keys(streamingBySession).length > 0,
     [streamingBySession],
@@ -2850,18 +3029,67 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   const isActiveSessionStreaming = !!activeSessionId && !!streamingBySession[activeSessionId];
   const isActiveSessionStopping = !!activeSessionId && !!stoppingBySession[activeSessionId];
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) ?? null, [tabs, activeTabId]);
-  const activeBackend: AiBackend = activeTab?.backend ?? pendingBackend ?? "opencode";
+  const activeBackend: AiBackend = activeTab?.backend ?? pendingBackend ?? (pocketServer ? "codex" : "opencode");
   const agents = agentsByBackend[activeBackend] || [];
   const modelOptions = modelOptionsByBackend[activeBackend] || [];
-  const selectedAgent = selectedAgentByBackend[activeBackend] || "";
-  const selectedModel = selectedModelByBackend[activeBackend] || "";
+  const pocketOptionsKey = activeTabId ?? "";
+  const pocketOptions = pocketTurnOptions[pocketOptionsKey];
+  const selectedAgent = pocketOptions?.mode ?? selectedAgentByBackend[activeBackend] ?? "";
+  const selectedModel = pocketServer ? pocketOptions?.model ?? "" : selectedModelByBackend[activeBackend] || "";
+  const draftScope = pocketServer ? `pocket:${pocketServer}` : `lunel:${sessionCode ?? ""}`;
+  const draftKey = JSON.stringify([draftScope, activeBackend, activeSessionId ?? "new"]);
+  const { setConversationScope } = usePlugins();
+  const conversationTitle = activeTab?.sessionId ? activeTab.title : t("aiPanel.newSessionTitle");
+  useEffect(() => {
+    setConversationScope(status === "connected" ? {
+      key: draftKey, host: draftScope, threadId: activeSessionId,
+      workspaceThreadId: pocketServer ? activeSessionId ?? pocketWorkspaceId : undefined,
+      title: conversationTitle,
+    } : null);
+  }, [activeSessionId, conversationTitle, draftKey, draftScope, pocketServer, pocketWorkspaceId, setConversationScope, status]);
+  useEffect(() => () => setConversationScope(null), [setConversationScope]);
+  const drafts = useComposerDrafts();
+  const { text: inputText, attachments: pendingAttachments, taggedFiles, skills: selectedSkills } = getComposerDraft(draftKey);
+  const changeDraft = useCallback((key: string, update: (draft: ComposerDraft) => ComposerDraft) => {
+    void updateComposerDraft(key, update).catch(error => {
+      logger.error("ai-panel", "could not save draft", { message: String(error) });
+    });
+  }, []);
+  const setInputText = useCallback((change: React.SetStateAction<string>) => {
+    changeDraft(draftKey, draft => {
+      const text = typeof change === "function" ? change(draft.text) : change;
+      return text === draft.text ? draft : { ...draft, text };
+    });
+  }, [changeDraft, draftKey]);
+  const setTaggedFiles = useCallback((change: (files: ComposerDraft["taggedFiles"]) => ComposerDraft["taggedFiles"]) => {
+    changeDraft(draftKey, draft => ({ ...draft, taggedFiles: change(draft.taggedFiles) }));
+  }, [changeDraft, draftKey]);
+  const hasComposerContent = Boolean(inputText.trim() || pendingAttachments.length);
+  const remainingPocketImages = POCKET_IMAGE_LIMIT - pendingAttachments.filter(file => file.mime.startsWith("image/")).length;
+  const unconfirmedPrompt = localPromptAttempts.find(attempt =>
+    attempt.bucketId === activeSessionId && attempt.message.metadata?.localStatus === "outcome-unknown"
+  );
+  const canSendPrompt = drafts !== null && hasComposerContent && !unconfirmedPrompt;
+  const showsStopAction = isActiveSessionStreaming && !canSendPrompt;
+  let sendBackground = colors.bg.base;
+  if (isChatSkin && (showsStopAction || canSendPrompt)) sendBackground = CHAT_SKIN_SEND_COLOR;
+  else if (showsStopAction) sendBackground = "transparent";
+  else if (canSendPrompt) sendBackground = colors.accent.default;
+  const inheritedModel = pocketServer && activeTab?.model
+    ? pocketModelOptionId(activeTab.model, modelOptions)
+    : pocketServer ? selectedModelByBackend[activeBackend] || "" : "";
+  const effectiveModel = selectedModel || inheritedModel;
+  const selectedReasoning = pocketServer
+    ? pocketOptions?.reasoningEffort ?? (selectedModel ? undefined : activeTab?.reasoningEffort) ?? ""
+    : codexReasoningEffort;
+  const selectedPermission = pocketServer ? pocketOptions?.permissionMode ?? "default" : codexPermissionMode;
   const providers = providersByBackend[activeBackend] || [];
   const selectedModelInfo = useMemo(() => {
-    const parsed = parseModelOptionId(selectedModel);
+    const parsed = parseModelOptionId(effectiveModel);
     if (!parsed) return undefined;
     const provider = providers.find((p) => p.id === parsed.providerID);
     return provider?.models?.[parsed.modelID];
-  }, [providers, selectedModel]);
+  }, [providers, effectiveModel]);
   const reasoningOptions = useMemo(() => {
     if (activeBackend === "opencode") {
       return Object.keys(selectedModelInfo?.variants ?? {}).map((variant) => ({
@@ -2870,18 +3098,22 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
       }));
     }
     const efforts = selectedModelInfo?.supportedReasoningEfforts ?? [];
+    if (pocketServer && efforts.length === 0) return [];
     if (efforts.length === 0) {
       const current = codexReasoningEffort || selectedModelInfo?.defaultReasoningEffort;
       return current
         ? [{ id: current, label: current.charAt(0).toUpperCase() + current.slice(1) }]
         : [];
     }
-    return efforts.map((effort) => ({
+    const options = efforts.map((effort) => ({
       id: effort.reasoningEffort,
       label: effort.reasoningEffort.charAt(0).toUpperCase() + effort.reasoningEffort.slice(1),
       description: effort.description,
     }));
-  }, [activeBackend, codexReasoningEffort, selectedModelInfo]);
+    return pocketServer
+      ? [{ id: "", label: t('common.default'), description: undefined }, ...options]
+      : options;
+  }, [activeBackend, codexReasoningEffort, selectedModelInfo, pocketServer, t]);
   const codexSpeedOptions = useMemo(() => {
     if (activeBackend !== "codex") return [];
     const tiers = selectedModelInfo?.additionalSpeedTiers ?? [];
@@ -2898,12 +3130,12 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   const composerBottomOffset = composerHeight;
 
   useEffect(() => {
-    if ((activeBackend !== "codex" && activeBackend !== "opencode") || reasoningOptions.length === 0) return;
+    if (pocketServer || (activeBackend !== "codex" && activeBackend !== "opencode") || reasoningOptions.length === 0) return;
     const supported = reasoningOptions.map((option) => option.id);
     if (supported.includes(codexReasoningEffort)) return;
     const defaultEffort = selectedModelInfo?.defaultReasoningEffort;
     setCodexReasoningEffort(defaultEffort && supported.includes(defaultEffort) ? defaultEffort : supported[0]);
-  }, [activeBackend, codexReasoningEffort, reasoningOptions, selectedModelInfo]);
+  }, [activeBackend, codexReasoningEffort, reasoningOptions, selectedModelInfo, pocketServer]);
 
   useEffect(() => {
     if (activeBackend !== "codex" || codexSpeedOptions.length === 0) return;
@@ -2919,6 +3151,30 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   useEffect(() => {
     streamingBySessionRef.current = streamingBySession;
   }, [streamingBySession]);
+
+  useEffect(() => {
+    sessionStatusesRef.current = sessionStatuses;
+  }, [sessionStatuses]);
+
+  const setSessionStatus = useCallback((
+    sessionId: string,
+    status: "running" | "completed" | "error",
+  ) => {
+    if (!sessionId) return;
+    // A failed Codex turn emits turn/failed, session.idle and session.error in
+    // that order. Keep the error until the next turn starts.
+    if (
+      status === "completed"
+      && sessionStatusesRef.current[sessionId] === "error"
+      && streamingBySessionRef.current[sessionId] !== true
+    ) {
+      return;
+    }
+    if (sessionStatusesRef.current[sessionId] === status) return;
+    const next = { ...sessionStatusesRef.current, [sessionId]: status };
+    sessionStatusesRef.current = next;
+    setSessionStatuses(next);
+  }, []);
 
   // AI hook with event handling
   const ai = useAI({
@@ -3041,6 +3297,10 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
           }
           const title = info.title as string;
           const updatedAt = (info.time as Record<string, unknown> | undefined)?.updated as number | undefined;
+          const modelSettings = {
+            ...("model" in info && { model: typeof info.model === "string" ? info.model : undefined }),
+            ...("reasoningEffort" in info && { reasoningEffort: typeof info.reasoningEffort === "string" ? info.reasoningEffort : undefined }),
+          };
           if (sessId) {
             setSessionTabs((prev) => {
               const existingIndex = prev.findIndex((t) => t.sessionId === sessId && t.backend === backend);
@@ -3048,6 +3308,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
                 const updated = [...prev];
                 updated[existingIndex] = {
                   ...updated[existingIndex],
+                  ...modelSettings,
                   title: title || updated[existingIndex].title,
                 };
                 updated.sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
@@ -3056,6 +3317,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
 
               return mergeSessionTabs(prev, [{
                 id: sessId,
+                ...modelSettings,
                 title: title || t('aiPanel.defaultConversationTitle'),
                 backend,
                 time: {
@@ -3094,6 +3356,13 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
             if (!prev[sessId]) return prev;
             const next = { ...prev };
             delete next[sessId];
+            return next;
+          });
+          setSessionStatuses((prev) => {
+            if (!(sessId in prev)) return prev;
+            const next = { ...prev };
+            delete next[sessId];
+            sessionStatusesRef.current = next;
             return next;
           });
           break;
@@ -3140,6 +3409,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
               };
             });
           }
+          if (sessId) setSessionStatus(sessId, streaming ? "running" : "completed");
           break;
         }
         case "session.idle": {
@@ -3168,6 +3438,16 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
               });
             }
             setSessionActivityLabels((prev) => ({ ...prev, [sessId]: i18n.t('aiPanel.activityDone') }));
+            if (settings.agentNotificationsEnabled && !props.turnFailed) {
+              void notifyAgentEvent({
+                key: `idle:${Date.now()}`,
+                sessionId: sessId,
+                event: "complete",
+                title: i18n.t('aiPanel.activityDone'),
+                body: tabs.find(tab => tab.sessionId === sessId)?.title || sessId,
+                soundEnabled: settings.agentNotificationSoundEnabled,
+              }).catch(() => {});
+            }
             // Codex streams partial deltas; after completion force a canonical
             // re-read so final rendering is clean and fully normalized.
             if (backend === "codex" && !codexFinalSyncInFlightRef.current.has(sessId)) {
@@ -3186,15 +3466,29 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
                 });
               });
             }
+            // turn/failed is followed by session.error; that final event flips
+            // this to error below.
+            setSessionStatus(sessId, "completed");
           }
           break;
         }
         case "permission.updated": {
           const sessId = (props.sessionID as string) || (props.sessionId as string);
           if (sessId) {
+            setSessionStatus(sessId, "running");
             setSessionActivityLabels((prev) => ({ ...prev, [sessId]: i18n.t('aiPanel.activityWaitingApproval') }));
           }
           setPendingPermission(props as unknown as AIPermission);
+          if (sessId && settings.agentNotificationsEnabled) {
+            void notifyAgentEvent({
+              key: String(props.id || 'permission'),
+              sessionId: sessId,
+              event: "permission",
+              title: i18n.t('aiPanel.activityWaitingApproval'),
+              body: String(props.title || tabs.find(tab => tab.sessionId === sessId)?.title || sessId),
+              soundEnabled: settings.agentNotificationSoundEnabled,
+            }).catch(() => {});
+          }
           break;
         }
         case "permission.replied": {
@@ -3208,6 +3502,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         case "question.asked": {
           const sessId = (props.sessionID as string) || (props.sessionId as string);
           if (sessId) {
+            setSessionStatus(sessId, "running");
             setStreamingBySession((prev) => (
               prev[sessId]
                 ? prev
@@ -3216,6 +3511,41 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
             setSessionActivityLabels((prev) => ({ ...prev, [sessId]: i18n.t('aiPanel.activityWaitingInput') }));
           }
           setPendingQuestion(props as unknown as AIQuestion);
+          if (sessId && settings.agentNotificationsEnabled) {
+            void notifyAgentEvent({
+              key: String(props.id || 'question'),
+              sessionId: sessId,
+              event: "question",
+              title: i18n.t('aiPanel.activityWaitingInput'),
+              body: tabs.find(tab => tab.sessionId === sessId)?.title || sessId,
+              soundEnabled: settings.agentNotificationSoundEnabled,
+            }).catch(() => {});
+          }
+          break;
+        }
+        case "session.retry": {
+          const sessId = (props.sessionID as string) || (props.sessionId as string);
+          if (!sessId) break;
+          setSessionStatus(sessId, "running");
+          setStreamingBySession((prev) => prev[sessId] ? prev : { ...prev, [sessId]: true });
+          setStoppingBySession((prev) => {
+            if (!prev[sessId]) return prev;
+            const next = { ...prev };
+            delete next[sessId];
+            return next;
+          });
+          setSessionActivityLabels((prev) => ({ ...prev, [sessId]: i18n.t('aiPanel.activityRetry') }));
+          if (settings.agentNotificationsEnabled) {
+            const error = typeof props.error === 'string' ? props.error : i18n.t('aiPanel.activityNetworkError');
+            void notifyAgentEvent({
+              key: String(props.retryKey || props.turnId || 'retry'),
+              sessionId: sessId,
+              event: "retry",
+              title: i18n.t('aiPanel.activityRetry'),
+              body: error,
+              soundEnabled: settings.agentNotificationSoundEnabled,
+            }).catch(() => {});
+          }
           break;
         }
         case "question.replied":
@@ -3234,14 +3564,17 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         }
         case "session.error":
         case "prompt_error": {
+          if (event.type === "session.error" && (props.willRetry === true || props.will_retry === true)) break;
           const rawErr = props.error;
           const errMsg = typeof rawErr === 'string' ? rawErr : (rawErr && typeof rawErr === 'object' ? ((rawErr as any).message || (rawErr as any).name || JSON.stringify(rawErr)) : null) || t('aiPanel.anErrorOccurred');
           const sessId = (props.sessionID as string) || (props.sessionId as string);
           if (sessId) {
             if (stoppingSessionIdsRef.current.has(sessId) && isAbortLikeError(rawErr)) {
               setSessionActivityLabels((prev) => ({ ...prev, [sessId]: "Interrupted" }));
+              setSessionStatus(sessId, "completed");
               break;
             }
+            setSessionStatus(sessId, "error");
             setStreamingBySession((prev) => {
               if (!prev[sessId]) return prev;
               const next = { ...prev };
@@ -3253,13 +3586,23 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
               ...prev,
               [sessId]: [...(prev[sessId] || []), errMsg],
             }));
+            if (settings.agentNotificationsEnabled) {
+              void notifyAgentEvent({
+                key: String(props.turnId || 'error') + ':' + errMsg,
+                sessionId: sessId,
+                event: "error",
+                title: i18n.t('aiPanel.activityError'),
+                body: errMsg,
+                soundEnabled: settings.agentNotificationSoundEnabled,
+              }).catch(() => {});
+            }
           } else {
             Alert.alert(i18n.t('aiPanel.aiError'), errMsg);
           }
           break;
         }
       }
-    }, []),
+    }, [settings.agentNotificationsEnabled, settings.agentNotificationSoundEnabled]),
   });
 
   // Initialize on connection
@@ -3341,7 +3684,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
               setModelOptionsByBackend((prev) => ({ ...prev, [backend]: models }));
               setSelectedModelByBackend((prev) => ({
                 ...prev,
-                [backend]: models.length > 0 ? (defaultModelId || models[0].id) : "",
+                [backend]: defaultModelId || (pocketServer ? "" : models[0]?.id ?? ""),
               }));
               setNeedsApiKeyByBackend((prev) => ({
                 ...prev,
@@ -3356,14 +3699,28 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
           }
         }));
 
-        // Fetch existing sessions from all backends
+        // Fetch existing sessions from all backends. A host switch can queue a
+        // target thread; open it after the full session list has been merged.
         try {
           const sessions = await ai.listSessions();
           if (Array.isArray(sessions) && sessions.length > 0) {
             const sessionTabs = mergeSessionTabs([], sessions as AISession[]);
             setSessionTabs(sessionTabs);
-            const latestTab = sessionTabs[sessionTabs.length - 1];
+            const pendingSessionId = consumePendingPocketSession(activeConnectionId);
+            const latestTab = pendingSessionId
+              ? sessionTabs.find(tab => tab.sessionId === pendingSessionId)
+              : sessionTabs[sessionTabs.length - 1];
+            if (!latestTab) {
+              if (pendingSessionId) {
+                setErrorMessages(prev => ({
+                  ...prev,
+                  [pendingSessionId]: [...(prev[pendingSessionId] || []), t('aiPanel.sessionNotFound')],
+                }));
+              }
+              return;
+            }
             setActiveTabId(latestTab.id);
+            if (pocketServer && latestTab.sessionId) selectPocketWorkspace(latestTab.sessionId);
 
             try {
               setLoadingSessionId(latestTab.sessionId!);
@@ -3378,8 +3735,21 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
               setLoadingSessionId((prev) => (prev === latestTab.sessionId ? null : prev));
             }
           }
+          const missingSessionId = consumePendingPocketSession(activeConnectionId);
+          if (missingSessionId) {
+            setErrorMessages(prev => ({
+              ...prev,
+              [missingSessionId]: [...(prev[missingSessionId] || []), t('aiPanel.sessionNotFound')],
+            }));
+          }
         } catch {
-          // No existing sessions
+          const pendingSessionId = consumePendingPocketSession(activeConnectionId);
+          if (pendingSessionId) {
+            setErrorMessages(prev => ({
+              ...prev,
+              [pendingSessionId]: [...(prev[pendingSessionId] || []), t('aiPanel.anErrorOccurred')],
+            }));
+          }
         } finally {
           setIsInitialSessionsLoading(false);
         }
@@ -3390,7 +3760,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     };
 
     init();
-  }, [status, isInitialized, ai]);
+  }, [status, isInitialized, ai, activeConnectionId, pocketServer, selectPocketWorkspace]);
 
   // Reset on disconnect
   useEffect(() => {
@@ -3401,7 +3771,9 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     }
   }, [status, sessionState]);
 
-  const refreshSessionMessages = useCallback(async (sessionId: string, backend: AiBackend, force = false) => {
+  const refreshSessionMessagesNow = useCallback(async (sessionId: string, backend: AiBackend, force: boolean, background: boolean) => {
+    const version = (messageSyncVersionRef.current[sessionId] ?? 0) + 1;
+    messageSyncVersionRef.current[sessionId] = version;
     try {
       const beforeMessages = messagesMapRef.current[sessionId] || [];
       logger.info("ai-panel", "refresh session messages requested", {
@@ -3412,7 +3784,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         beforePartCount: beforeMessages.reduce((sum, message) => sum + (message.parts?.length || 0), 0),
         beforeRoles: beforeMessages.map((message) => message.role),
       });
-      setLoadingSessionId(sessionId);
+      if (!background) setLoadingSessionId(sessionId);
       const msgs = await ai.getMessages(sessionId, backend);
       if (!Array.isArray(msgs)) return;
       const incoming = msgs as AIMessage[];
@@ -3427,6 +3799,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
       });
       logLoadedChatState("refresh-fetch", sessionId, backend, incoming);
       setMessagesMap((prev) => {
+        if (messageSyncVersionRef.current[sessionId] !== version) return prev;
         const next = backend === "codex"
           ? incoming.map((msg) => {
               const existingMsg = (prev[sessionId] || []).find((m) => m.id === msg.id);
@@ -3437,7 +3810,10 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
               };
             })
           : incoming;
-        if (!force && sameMessagesShape(prev[sessionId], next)) {
+        const unchanged = pocketServer
+          ? JSON.stringify(prev[sessionId]) === JSON.stringify(next)
+          : sameMessagesShape(prev[sessionId], next);
+        if (!force && unchanged) {
           logger.info("ai-panel", "refresh session messages skipped", {
             sessionId,
             backend,
@@ -3460,9 +3836,36 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         logLoadedChatState("refresh-apply", sessionId, backend, next);
         return { ...prev, [sessionId]: next };
       });
-      try {
-        const statuses = await ai.getStatuses(backend);
-        if (Object.prototype.hasOwnProperty.call(statuses, sessionId)) {
+      generalRefreshFailuresRef.current[sessionId] = 0;
+    } catch (error) {
+      generalRefreshFailuresRef.current[sessionId] = Math.min(
+        (generalRefreshFailuresRef.current[sessionId] ?? 0) + 1,
+        4,
+      );
+      logger.warn("ai-panel", "session message refresh failed", {
+        sessionId,
+        backend,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      if (settings.agentNotificationsEnabled) {
+        const message = error instanceof Error ? error.message : String(error);
+        void notifyAgentEvent({
+          key: `network:${message}`,
+          sessionId,
+          event: "network",
+          title: i18n.t('aiPanel.activityNetworkError'),
+          body: message,
+          soundEnabled: settings.agentNotificationSoundEnabled,
+        }).catch(() => {});
+      }
+    }
+  }, [ai, pocketServer, settings.agentNotificationSoundEnabled, settings.agentNotificationsEnabled]);
+
+  const refreshSessionStatus = useCallback(async (sessionId: string, backend: AiBackend) => {
+    try {
+      const statuses = await ai.getStatuses(backend);
+      if (messageSyncVersionRef.current[sessionId] == null) return;
+      if (Object.prototype.hasOwnProperty.call(statuses, sessionId)) {
           const running = isAiStatusRunning(statuses[sessionId]);
           setStreamingBySession((prev) => {
             if (running) return prev[sessionId] ? prev : { ...prev, [sessionId]: true };
@@ -3472,8 +3875,10 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
             return next;
           });
           if (running) {
+            setSessionStatus(sessionId, "running");
             setSessionActivityLabels((prev) => ({ ...prev, [sessionId]: prev[sessionId] || "Thinking..." }));
           } else if (!stoppingSessionIdsRef.current.has(sessionId)) {
+            setSessionStatus(sessionId, "completed");
             setStoppingBySession((prev) => {
               if (!prev[sessionId]) return prev;
               const next = { ...prev };
@@ -3481,16 +3886,76 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
               return next;
             });
           }
-        }
-      } catch {
-        // Older CLIs may not expose status snapshots yet.
       }
     } catch {
-      // best effort refresh
-    } finally {
-      setLoadingSessionId((prev) => (prev === sessionId ? null : prev));
+      // Older CLIs may not expose status snapshots yet.
     }
-  }, [ai]);
+  }, [ai, setSessionStatus]);
+
+  const refreshSessionMessages = useCallback((sessionId: string, backend: AiBackend, force = false, background = false) => {
+    const key = `${backend}:${sessionId}`;
+    const active = messageRefreshInFlightRef.current.get(key);
+    let foregroundRequested = !background;
+    if (!background) setLoadingSessionId(sessionId);
+    if (active) {
+      const queued = queuedMessageRefreshRef.current.get(key);
+      queuedMessageRefreshRef.current.set(key, {
+        force: force || queued?.force || false,
+        // A foreground request must win over any refresh already queued by a
+        // background poll. Otherwise its loading indicator has no finalizer.
+        background: background && queued?.background !== false,
+      });
+      return active;
+    }
+
+    const run = (async () => {
+      let first = true;
+      while (first || queuedMessageRefreshRef.current.has(key)) {
+        const options = first
+          ? { force, background }
+          : queuedMessageRefreshRef.current.get(key) ?? { force: false, background: true };
+        if (!options.background) foregroundRequested = true;
+        queuedMessageRefreshRef.current.delete(key);
+        first = false;
+        await Promise.allSettled([
+          refreshSessionMessagesNow(sessionId, backend, options.force, options.background),
+          refreshSessionStatus(sessionId, backend),
+        ]);
+      }
+    })().finally(() => {
+      if (messageRefreshInFlightRef.current.get(key) === run) {
+        messageRefreshInFlightRef.current.delete(key);
+        queuedMessageRefreshRef.current.delete(key);
+        if (foregroundRequested) setLoadingSessionId((prev) => (prev === sessionId ? null : prev));
+      }
+    });
+    messageRefreshInFlightRef.current.set(key, run);
+    return run;
+  }, [refreshSessionMessagesNow, refreshSessionStatus]);
+
+  const notifyHistoryState = useCallback((sessionId: string, messages: AIMessage[]) => {
+    if (!settings.agentNotificationsEnabled || !pocketServer) return;
+    const title = tabs.find(tab => tab.sessionId === sessionId)?.title || sessionId;
+    for (const activity of messages.flatMap(message => message.parts || []).filter(part => part.type === "activity")) {
+      const kind = String(activity.activityKind || "").toLowerCase();
+      if (kind !== "retry" && kind !== "waitingapproval" && kind !== "turnfailed") continue;
+      const key = String(activity.id || `${kind}:${activity.text || ""}`);
+      const event = kind === "retry" ? "retry" : kind === "waitingapproval" ? "blocked" : "error";
+      void notifyAgentEvent({
+        key,
+        sessionId,
+        event,
+        title: deriveActivityLabelFromPart(activity) || kind,
+        body: typeof activity.text === "string" && activity.text.trim() ? activity.text : title,
+        soundEnabled: settings.agentNotificationSoundEnabled,
+      }).catch(() => {});
+    }
+  }, [pocketServer, settings.agentNotificationSoundEnabled, settings.agentNotificationsEnabled, tabs]);
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    notifyHistoryState(activeSessionId, messagesMap[activeSessionId] || []);
+  }, [activeSessionId, messagesMap, notifyHistoryState]);
 
   useEffect(() => {
     if (status !== "connected" || !isInitialized || !isActive || drawerStatus !== "open") return;
@@ -3551,6 +4016,77 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   }, [status, isInitialized, isActive, isActiveSessionStreaming, activeBackend, activeSessionId, refreshSessionMessages]);
 
   useEffect(() => {
+    if (activeBackend !== "codex" || pocketServer || status !== "connected" || !isActive || !activeSessionId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      if (cancelled) return;
+      const failures = generalRefreshFailuresRef.current[activeSessionId] ?? 0;
+      const delay = failures > 0
+        ? Math.min(8000, 2000 * 2 ** (failures - 1))
+        : streamingBySessionRef.current[activeSessionId] ? 1300 : 2500;
+      timer = setTimeout(refresh, delay);
+      if (AppState.currentState === "active") {
+        await refreshSessionMessagesRef.current(activeSessionId, "codex", false, true);
+      }
+    };
+    void refresh();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [activeBackend, pocketServer, status, isActive, activeSessionId]);
+
+  useEffect(() => {
+    if (!pocketServer || status !== "connected" || !isActive || !activeSessionId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      const startedAt = Date.now();
+      if (AppState.currentState === "active") {
+        const previous = messagesMapRef.current[activeSessionId];
+        await refreshSessionMessagesRef.current(activeSessionId, "codex", false, true);
+        const current = messagesMapRef.current[activeSessionId];
+        const failed = current === previous && Date.now() - startedAt >= 20_000;
+        pocketRefreshFailuresRef.current[activeSessionId] = failed
+          ? Math.min((pocketRefreshFailuresRef.current[activeSessionId] ?? 0) + 1, 4)
+          : 0;
+      }
+      if (!cancelled) {
+        const failures = pocketRefreshFailuresRef.current[activeSessionId] ?? 0;
+        const delay = failures > 0
+          ? Math.min(8000, 2000 * 2 ** (failures - 1))
+          : streamingBySessionRef.current[activeSessionId] ? 1300 : 2500;
+        timer = setTimeout(refresh, delay);
+      }
+    };
+    const resume = () => {
+      if (!cancelled) {
+        clearTimeout(timer);
+        void refresh();
+      }
+    };
+    timer = setTimeout(refresh, 500);
+    const subscription = AppState.addEventListener("change", nextState => {
+      if (nextState === "active") resume();
+    });
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      subscription.remove();
+    };
+  }, [pocketServer, status, isActive, activeSessionId]);
+
+  useEffect(() => {
+    const wasOpen = previousDrawerStatusRef.current === "open";
+    previousDrawerStatusRef.current = drawerStatus;
+    if (wasOpen && drawerStatus !== "open" && pocketServer && isActive && activeSessionId) {
+      void refreshSessionMessagesRef.current(activeSessionId, "codex", false, true);
+    }
+  }, [drawerStatus, pocketServer, isActive, activeSessionId]);
+
+
+  useEffect(() => {
     const loadDetailedViewPreference = async () => {
       try {
         const stored = await AsyncStorage.getItem(AI_DETAILED_VIEW_STORAGE_KEY);
@@ -3577,7 +4113,85 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     if (tab && !tab.sessionId) return tab.id;
     return null;
   }, [activeSessionId, tabs, activeTabId]);
-  const currentMessages = activeMessageBucketId ? messagesMap[activeMessageBucketId] || [] : [];
+  const historyMessages = activeMessageBucketId ? messagesMap[activeMessageBucketId] : undefined;
+  const historySubmissionIds = useMemo(() => new Set(
+    historyMessages?.map(message => message.metadata?.clientSubmissionId).filter(Boolean),
+  ), [historyMessages]);
+  const currentMessages = useMemo(() => [
+    ...(historyMessages || []),
+    ...localPromptAttempts
+      .filter(({ bucketId, message }) => bucketId === activeMessageBucketId
+        && !historySubmissionIds.has(message.metadata?.clientSubmissionId))
+      .map(({ message }) => message),
+  ], [activeMessageBucketId, historyMessages, historySubmissionIds, localPromptAttempts]);
+
+  const clearSubmittedDraft = useCallback(({ draftKey: key, draftText, attachments, taggedFiles: submittedTags, skills }:
+    Omit<LocalPromptAttempt, "message" | "bucketId">
+  ) => {
+    changeDraft(key, draft => ({
+      text: draft.text === draftText ? "" : draft.text,
+      attachments: draft.attachments.filter(file => !attachments.includes(file)),
+      taggedFiles: draft.taggedFiles === submittedTags ? [] : draft.taggedFiles,
+      skills: draft.skills === skills && draft.text === draftText ? [] : draft.skills,
+    }));
+  }, [changeDraft]);
+
+  useEffect(() => {
+    const confirmed = localPromptAttempts.filter(attempt => attempt.bucketId === activeMessageBucketId
+      && historySubmissionIds.has(attempt.message.metadata?.clientSubmissionId));
+    if (!confirmed.length) return;
+    for (const attempt of confirmed) {
+      if (attempt.message.metadata?.localStatus !== "sent") clearSubmittedDraft(attempt);
+    }
+    const confirmedIds = new Set(confirmed.map(attempt => attempt.message.id));
+    setLocalPromptAttempts(previous => previous.filter(({ message }) => !confirmedIds.has(message.id)));
+  }, [activeMessageBucketId, clearSubmittedDraft, historySubmissionIds, localPromptAttempts]);
+
+  const { getPromptSubmission, listCodexSkills } = ai;
+  const skillMention = activeBackend === "codex" && composerFocused
+    ? /(?:^|\s)[$＄]([\w:.-]*)$/.exec(inputText) : null;
+  const showSkillMenu = activeBackend === "codex" && (skillsOpen || skillMention !== null);
+  useEffect(() => {
+    if (!showSkillMenu) return;
+    let cancelled = false;
+    setSkillCatalog({ rows: [], notice: t("aiPanel.codexLoadingSkills") });
+    void listCodexSkills(activeSessionId ?? undefined).then(rows => {
+      if (!cancelled) setSkillCatalog({ rows, notice: rows.length ? undefined : t("aiPanel.codexNoSkills") });
+    }).catch(error => {
+      if (!cancelled) setSkillCatalog({ rows: [], notice: error instanceof Error ? error.message : String(error) });
+    });
+    return () => { cancelled = true; };
+  }, [activeSessionId, listCodexSkills, showSkillMenu, t]);
+  useEffect(() => { setSkillsOpen(false); }, [draftKey]);
+  useEffect(() => {
+    const submissionId = unconfirmedPrompt?.message.metadata?.clientSubmissionId;
+    if (!unconfirmedPrompt || typeof submissionId !== "string" || !pocketServer || status !== "connected") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const check = async () => {
+      const result = await getPromptSubmission(unconfirmedPrompt.bucketId, submissionId).catch(() => null);
+      if (cancelled) return;
+      if (result?.state !== "accepted" && result?.state !== "failed") {
+        timer = setTimeout(check, 3000);
+        return;
+      }
+      const accepted = result.state === "accepted";
+      if (accepted) clearSubmittedDraft(unconfirmedPrompt);
+      setLocalPromptAttempts(previous => previous.map(attempt => attempt !== unconfirmedPrompt ? attempt : {
+        ...attempt,
+        message: {
+          ...attempt.message,
+          metadata: { ...attempt.message.metadata, localStatus: accepted ? "sent" : "failed", sendError: result.message },
+        },
+      }));
+      if (accepted) void refreshSessionMessagesRef.current(unconfirmedPrompt.bucketId, "codex", false, true);
+    };
+    void check();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [clearSubmittedDraft, getPromptSubmission, pocketServer, status, unconfirmedPrompt]);
   const renderedMessages = useMemo(
     () => {
       if (activeBackend !== "opencode") return currentMessages;
@@ -3588,15 +4202,19 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     [activeBackend, currentMessages],
   );
   const currentErrors = activeMessageBucketId ? errorMessages[activeMessageBucketId] || [] : [];
-const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.name
-    || (activeBackend === "codex" ? t('aiPanel.modelAuto') : t('aiPanel.modelSelect'));
-  const selectedModelName = truncateButtonLabel(selectedModelNameFull);
+  const selectedModelNameFull = modelOptions.find(model => model.id === effectiveModel)?.name
+    || (pocketServer && parseModelOptionId(effectiveModel)?.modelID)
+    || t(pocketServer || activeBackend !== "codex" ? "aiPanel.modelSelect" : "aiPanel.modelAuto");
+  const selectedModelName = isChatSkin ? selectedModelNameFull : truncateButtonLabel(selectedModelNameFull);
+  const selectedReasoningLabel = reasoningOptions.find(option => option.id === selectedReasoning)?.label;
   const combinedConfigLabel = selectedModelName;
   useEffect(() => {
     isNearBottomRef.current = true;
-    autoFollowRef.current = isActiveSessionStreaming;
+    keepBottomOnResizeRef.current = true;
+    pendingHistoryOffsetRef.current = null;
+    clearScheduledScroll();
     setShowScrollToBottom(false);
-  }, [activeSessionId, isActiveSessionStreaming]);
+  }, [activeMessageBucketId, clearScheduledScroll]);
 
   useEffect(() => {
     const wasStreaming = prevStreamingRef.current;
@@ -3647,11 +4265,18 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
   }, []);
 
   const createNewTab = () => {
-    setBackendPickerVisible(true);
+    if (pocketServer) void createNewTabWithBackend("codex");
+    else setBackendPickerVisible(true);
   };
 
   const createNewTabWithBackend = async (backend: "opencode" | "codex") => {
     const previousActiveTabId = activeTabId;
+    const existingDraft = draftTabs.find(tab => tab.backend === backend);
+    if (existingDraft) {
+      setBackendPickerVisible(false);
+      setActiveTabId(existingDraft.id);
+      return;
+    }
     const draftTabId = `draft-${backend}-${Date.now().toString(36)}`;
     const draftTab: AITab = {
       id: draftTabId,
@@ -3665,8 +4290,6 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
     setDraftTabs((prev) => [...prev, draftTab]);
     setMessagesMap((prev) => ({ ...prev, [draftTabId]: prev[draftTabId] || [] }));
     setActiveTabId(draftTabId);
-    setInputText("");
-    setPendingImage(null);
 
     try {
       const availableBackends = await ai.getBackends();
@@ -3778,14 +4401,14 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
     setPendingBackend(null);
     setActiveTabId(tabId);
     const tab = tabs.find((t) => t.id === tabId);
-    if (tab?.sessionId && !messagesMap[tab.sessionId]) {
+    if (tab?.sessionId) {
       try {
-        setLoadingSessionId(tab.sessionId);
-        const msgs = await ai.getMessages(tab.sessionId, tab.backend);
-        if (Array.isArray(msgs)) {
-          logLoadedChatState("tab-open", tab.sessionId, tab.backend, msgs as AIMessage[]);
-          setMessagesMap((prev) => ({ ...prev, [tab.sessionId!]: msgs as AIMessage[] }));
-        }
+        // Opening a cached tab used to skip the network entirely.  A desktop
+        // turn can have changed since that cache was filled, so always pull
+        // the latest page while retaining the cached messages on screen.
+        if (!messagesMap[tab.sessionId]) setLoadingSessionId(tab.sessionId);
+        pocketRefreshFailuresRef.current[tab.sessionId] = 0;
+        await refreshSessionMessagesRef.current(tab.sessionId, tab.backend, false, true);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err ?? "");
         if (/session not found/i.test(message) || /NotFoundError/i.test(message)) {
@@ -3805,7 +4428,7 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
         setLoadingSessionId((prev) => (prev === tab.sessionId ? null : prev));
       }
     }
-  }, [tabs, messagesMap, ai]);
+  }, [tabs, messagesMap]);
 
   const clearReconnectTransientAiState = useCallback((sessionId?: string, preserveStatusState = false) => {
     setWorkspaceFilesLoading(false);
@@ -3903,12 +4526,37 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
         : undefined;
     }
     if (activeBackend !== "codex") return undefined;
+    if (pocketServer) return {
+      reasoningEffort: pocketOptions?.reasoningEffort,
+      permissionMode: selectedPermission,
+      mode: pocketOptions?.mode,
+    };
     return {
       reasoningEffort: codexReasoningEffort,
       speed: codexSpeed,
       permissionMode: codexPermissionMode,
+      mode: pocketOptions?.mode,
     };
-  }, [activeBackend, codexPermissionMode, codexReasoningEffort, codexSpeed, reasoningOptions]);
+  }, [activeBackend, codexPermissionMode, codexReasoningEffort, codexSpeed, reasoningOptions, pocketServer, selectedPermission, pocketOptions?.reasoningEffort, pocketOptions?.mode]);
+
+  const updatePocketOptions = (next: Partial<CodexPromptOptions & { model: string }>) => {
+    setPocketTurnOptions(prev => ({ ...prev, [pocketOptionsKey]: { ...prev[pocketOptionsKey], ...next } }));
+  };
+
+  const selectPermission = (permissionMode: NonNullable<CodexPromptOptions["permissionMode"]>) => {
+    if (!pocketServer) {
+      setCodexPermissionMode(permissionMode);
+      return;
+    }
+    if (permissionMode !== "full-access") {
+      updatePocketOptions({ permissionMode });
+      return;
+    }
+    Alert.alert(t('aiPanel.permissionFullAccess'), t('aiPanel.pocketFullAccessConfirm'), [
+      { text: t('common.cancel'), style: "cancel" },
+      { text: t('aiPanel.pocketApply'), onPress: () => updatePocketOptions({ permissionMode }) },
+    ]);
+  };
 
   // Permission reply
   const handlePermissionReply = async (response: PermissionResponse) => {
@@ -3987,12 +4635,86 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
   }, [resetEqualizer]);
 
   const handleAttachment = useCallback(() => {
+    if (!drafts || attachmentPicker.current || submittingPromptRef.current) return;
+    Keyboard.dismiss();
+    setAtMentionActive(false);
     setActiveSheet(null);
     setShowAttachMenu(true);
+  }, [drafts]);
+
+  const queueAttachmentPicker = useCallback((picker: () => Promise<void>) => {
+    if (attachmentPicker.current) return;
+    attachmentPicker.current = picker;
+    setShowAttachMenu(false);
   }, []);
 
-  const handleAttachGallery = useCallback(async () => {
-    setShowAttachMenu(false);
+  const openQueuedPicker = useCallback(() => {
+    requestAnimationFrame(() => {
+      const picker = attachmentPicker.current;
+      if (!picker) return;
+      void picker().finally(() => {
+        if (attachmentPicker.current === picker) attachmentPicker.current = null;
+      });
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!isActive) attachmentPicker.current = null;
+  }, [isActive]);
+
+  const removePendingAttachment = useCallback((url: string) => {
+    changeDraft(draftKey, draft => ({ ...draft, attachments: draft.attachments.filter(file => file.url !== url) }));
+  }, [changeDraft, draftKey]);
+
+  const canAddPhoto = () => {
+    if (!pocketServer || remainingPocketImages > 0) return true;
+    Alert.alert(t("aiPanel.attachTitle"), t("aiPanel.pocketImageLimit", { count: POCKET_IMAGE_LIMIT }));
+    return false;
+  };
+
+  const addAttachments = async (files: AIFileAttachment[]) => {
+    const seen = new Set(pendingAttachments.map(file => file.url));
+    const accepted: AIFileAttachment[] = [];
+    const unsupported: string[] = [];
+    let remaining = remainingPocketImages;
+    let exceeded = false;
+    for (const file of files) {
+      if (seen.has(file.url)) continue;
+      seen.add(file.url);
+      if (pocketServer && file.mime.startsWith("image/")) {
+        if (!POCKET_IMAGE_TYPE.test(file.mime)) {
+          unsupported.push(file.filename || file.mime);
+          continue;
+        }
+        if (remaining === 0) {
+          exceeded = true;
+          continue;
+        }
+        remaining--;
+      }
+      accepted.push(file);
+    }
+    const { saved, failed } = accepted.length ? await copyComposerAttachments(accepted) : { saved: [], failed: 0 };
+    if (saved.length) {
+      await updateComposerDraft(draftKey, draft => ({ ...draft, attachments: [...draft.attachments, ...saved] }));
+    }
+    const notices = [
+      ...(failed ? [t("aiPanel.failedPickFile")] : []),
+      ...(unsupported.length ? [t("aiPanel.pocketUnsupportedImages", { files: unsupported.join(", ") })] : []),
+      ...(exceeded ? [t("aiPanel.pocketImageLimit", { count: POCKET_IMAGE_LIMIT })] : []),
+    ];
+    if (notices.length) Alert.alert(t("aiPanel.attachTitle"), notices.join("\n"));
+  };
+
+  const photoAttachment = (asset: ImagePicker.ImagePickerAsset): AIFileAttachment => ({
+    type: "file",
+    mime: inferImageMime(asset.uri, asset.mimeType).replace("image/jpg", "image/jpeg"),
+    filename: asset.fileName || asset.uri.split("/").pop() || "image",
+    url: asset.uri,
+  });
+
+  const handleAttachGallery = async () => {
+    if (!canAddPhoto()) return;
     try {
       const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!permission.granted) {
@@ -4003,27 +4725,23 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
         mediaTypes: ["images"],
         quality: 0.9,
         base64: false,
-        allowsMultipleSelection: false,
+        allowsMultipleSelection: true,
+        ...(pocketServer && { selectionLimit: remainingPocketImages }),
         presentationStyle: Platform.OS === "ios" ? ImagePicker.UIImagePickerPresentationStyle.FULL_SCREEN : undefined,
         preferredAssetRepresentationMode: Platform.OS === "ios"
           ? ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible
           : undefined,
         shouldDownloadFromNetwork: Platform.OS === "ios",
       });
-      if (result.canceled || !result.assets?.[0]) return;
-      const asset = result.assets[0];
-      const mime = inferImageMime(asset.uri, asset.mimeType);
-      const filename = asset.fileName || asset.uri.split("/").pop() || "image";
-      const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 });
-      setPendingImage({ type: "file", mime, filename, url: `data:${mime};base64,${base64}` });
+      if (!result.canceled) await addAttachments(result.assets.map(photoAttachment));
     } catch (err) {
       console.error("Gallery pick error:", err);
       Alert.alert(t('common.error'), t('aiPanel.failedPickImage'));
     }
-  }, []);
+  };
 
-  const handleAttachCamera = useCallback(async () => {
-    setShowAttachMenu(false);
+  const handleAttachCamera = async () => {
+    if (!canAddPhoto()) return;
     try {
       const permission = await ImagePicker.requestCameraPermissionsAsync();
       if (!permission.granted) {
@@ -4036,74 +4754,33 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
         base64: false,
         presentationStyle: Platform.OS === "ios" ? ImagePicker.UIImagePickerPresentationStyle.FULL_SCREEN : undefined,
       });
-      if (result.canceled || !result.assets?.[0]) return;
-      const asset = result.assets[0];
-      const mime = inferImageMime(asset.uri, asset.mimeType);
-      const filename = asset.fileName || asset.uri.split("/").pop() || "photo";
-      const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 });
-      setPendingImage({ type: "file", mime, filename, url: `data:${mime};base64,${base64}` });
+      if (!result.canceled) await addAttachments(result.assets.map(photoAttachment));
     } catch (err) {
       console.error("Camera error:", err);
       Alert.alert(t('common.error'), t('aiPanel.failedTakePhoto'));
     }
-  }, []);
+  };
 
-  const handleAttachFile = useCallback(async () => {
-    setShowAttachMenu(false);
+  const handleAttachFile = async () => {
     try {
-      const result = await DocumentPicker.getDocumentAsync({ copyToCacheDirectory: true });
-      if (result.canceled || !result.assets?.[0]) return;
-      const asset = result.assets[0];
-      const mime = asset.mimeType || "application/octet-stream";
-      const filename = asset.name;
-      const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 });
-      setPendingImage({ type: "file", mime, filename, url: `data:${mime};base64,${base64}` });
+      const result = await DocumentPicker.getDocumentAsync({
+        copyToCacheDirectory: true,
+        multiple: true,
+      });
+      if (result.canceled) return;
+      await addAttachments(result.assets.map(asset => {
+        const extension = /\.(png|jpe?g|webp)$/i.exec(asset.name)?.[1].toLowerCase();
+        const reported = asset.mimeType?.toLowerCase();
+        const mime = !reported || reported === "application/octet-stream"
+          ? extension ? `image/${extension === "jpg" ? "jpeg" : extension}` : "application/octet-stream"
+          : reported === "image/jpg" ? "image/jpeg" : reported;
+        return { type: "file", mime, filename: asset.name, url: asset.uri };
+      }));
     } catch (err) {
       console.error("Document pick error:", err);
       Alert.alert(t('common.error'), t('aiPanel.failedPickFile'));
     }
-  }, []);
-
-  const handlePickImage = useCallback(async () => {
-    try {
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        Alert.alert(t('aiPanel.photosPermTitle'), t('aiPanel.photosPermDesc'));
-        return;
-      }
-
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images"],
-        quality: 0.9,
-        base64: false,
-        allowsMultipleSelection: false,
-        presentationStyle: Platform.OS === "ios" ? ImagePicker.UIImagePickerPresentationStyle.FULL_SCREEN : undefined,
-        preferredAssetRepresentationMode: Platform.OS === "ios"
-          ? ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible
-          : undefined,
-        shouldDownloadFromNetwork: Platform.OS === "ios",
-      });
-
-      if (result.canceled || !result.assets?.[0]) {
-        return;
-      }
-
-      const asset = result.assets[0];
-      const mime = inferImageMime(asset.uri, asset.mimeType);
-      const filename = asset.fileName || asset.uri.split("/").pop() || "image";
-      const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 });
-
-      setPendingImage({
-        type: "file",
-        mime,
-        filename,
-        url: `data:${mime};base64,${base64}`,
-      });
-    } catch (err) {
-      console.error("Image pick error:", err);
-      Alert.alert(t('common.error'), t('aiPanel.failedPickImage'));
-    }
-  }, []);
+  };
 
   const abortSessionGracefully = useCallback(async (sessionId: string, backend: AiBackend) => {
     if (stoppingSessionIdsRef.current.has(sessionId)) {
@@ -4111,6 +4788,7 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
     }
 
     stoppingSessionIdsRef.current.add(sessionId);
+    setSessionStatus(sessionId, "running");
     setStoppingBySession((prev) => ({ ...prev, [sessionId]: true }));
     setStreamingBySession((prev) => ({ ...prev, [sessionId]: true }));
     setSessionActivityLabels((prev) => ({ ...prev, [sessionId]: "Stopping..." }));
@@ -4121,6 +4799,7 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
         await refreshSessionMessagesRef.current(sessionId, backend, true);
       }
       setSessionActivityLabels((prev) => ({ ...prev, [sessionId]: "Interrupted" }));
+      setSessionStatus(sessionId, "completed");
       setStreamingBySession((prev) => {
         if (!prev[sessionId]) return prev;
         const next = { ...prev };
@@ -4139,17 +4818,28 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
         return next;
       });
     }
-  }, [ai]);
+  }, [ai, setSessionStatus]);
 
   // Send message / handle slash commands
-  const sendMessage = async (rawText?: string) => {
-    let text = (rawText ?? inputText).trim();
-    if (!text && !pendingImage) return;
+  const submitMessage = async (draftText: string, attachments: AIFileAttachment[], followUp: boolean) => {
+    let text = draftText.trim();
+    const command = activeBackend === "codex" ? parseCodexCommand(text) : undefined;
+    const inlinePlan = command?.name === "plan" && Boolean(command.argument);
+    if (inlinePlan && command) {
+      updatePocketOptions({ mode: "plan" });
+      text = command.argument;
+    }
     const displayText = text;
+    if (inlinePlan && followUp) {
+      Alert.alert(t("common.error"), t("aiPanel.codexCommandBusy"));
+      return;
+    }
+    const nativeCommand = inlinePlan ? undefined : command;
+    const submittedDraft = { draftKey, draftText, attachments, taggedFiles, skills: selectedSkills };
 
-    // Inject @mentioned file contents as context
+    // Inject @mentioned file contents as context when the transport supports file access.
     const mentionMatches = [...text.matchAll(/@([\w.\-]+)/g)];
-    if (mentionMatches.length > 0) {
+    if (!nativeCommand && !pocketServer && mentionMatches.length > 0) {
       const fileSections: string[] = [];
       for (const match of mentionMatches) {
         const mentionedName = match[1];
@@ -4172,17 +4862,53 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
       }
     }
 
-    if (rawText == null) {
-      setInputText("");
-      animateInputHeight(52);
-      Keyboard.dismiss();
-      setTaggedFiles([]);
+    if (!followUp && nativeCommand?.name !== "skills") Keyboard.dismiss();
+    setAtMentionActive(false);
+
+    const clearCommandText = () => setInputText(current => current === draftText ? "" : current);
+    if (nativeCommand) {
+      switch (nativeCommand.name) {
+        case "skills":
+          clearCommandText();
+          setSkillsOpen(true);
+          return;
+        case "model":
+        case "permissions":
+          clearCommandText();
+          setPopoverPage(nativeCommand.name === "model" ? "models" : "permissions");
+          setActiveSheet("popover");
+          return;
+        case "new":
+          clearCommandText();
+          await createNewTabWithBackend("codex");
+          return;
+        case "plan": {
+          const mode = selectedAgent === "plan" ? "default" : "plan";
+          updatePocketOptions({ mode });
+          clearCommandText();
+          Alert.alert(t(mode === "plan" ? "aiPanel.codexPlanEnabled" : "aiPanel.codexPlanDisabled"));
+          return;
+        }
+        case "status":
+          Alert.alert(t("aiPanel.codexStatus"), [
+            activeTab?.title, selectedModelNameFull, selectedReasoningLabel,
+            selectedAgent === "plan" ? t("aiPanel.codexPlanEnabled") : undefined,
+            isActiveSessionStreaming ? t("aiPanel.activityThinking") : undefined,
+          ].filter(Boolean).join("\n"));
+          clearCommandText();
+          return;
+        case "stop":
+          if (activeSessionId) await abortSessionGracefully(activeSessionId, "codex");
+          clearCommandText();
+          return;
+        default:
+          break;
+      }
     }
 
     // Resolve backend + transient draft context
-    const activeTab = tabs.find((t) => t.id === activeTabId);
-    const messageBackend: "opencode" | "codex" = activeTab?.backend ?? pendingBackend ?? "opencode";
-    const selectedAgentForBackend = selectedAgent || undefined;
+    const messageBackend: "opencode" | "codex" = activeTab?.backend ?? pendingBackend ?? (pocketServer ? "codex" : "opencode");
+    const selectedAgentForBackend = inlinePlan ? "plan" : selectedAgent || undefined;
     let sessId = activeSessionId;
     let localDraftTabId: string | null = activeTab && !activeTab.sessionId ? activeTab.id : null;
     if (!sessId && !localDraftTabId) {
@@ -4203,6 +4929,13 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
       try {
         const session = await ai.createSession(undefined, messageBackend);
         sessId = session.id;
+        if (pocketOptions || inlinePlan) {
+          setPocketTurnOptions(prev => {
+            const next = { ...prev, [session.id]: { ...prev[pocketOptionsKey], ...(inlinePlan && { mode: "plan" as const }) } };
+            delete next[pocketOptionsKey];
+            return next;
+          });
+        }
         const derivedTitle = displayText.replace(/@[\w.\-]+\s*/g, "").trim().slice(0, 40) || displayText.trim().slice(0, 40);
         const sessionTitle = (session.title || "").trim() || derivedTitle || (messageBackend === "codex" ? "Codex" : "OpenCode");
         setSessionTabs((prev) => mergeSessionTabs(prev, [{ ...session, backend: messageBackend } as AISession]));
@@ -4227,6 +4960,18 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
               : t
           ));
         });
+        const sessionDraftKey = JSON.stringify([draftScope, messageBackend, session.id]);
+        await moveComposerDraft(draftKey, sessionDraftKey).catch(error => {
+          logger.error("ai-panel", "could not save draft", { message: String(error) });
+        });
+        moveToolRecords(draftKey, {
+          key: sessionDraftKey, host: draftScope, threadId: session.id,
+          workspaceThreadId: pocketServer ? session.id : undefined, title: sessionTitle,
+        });
+        submittedDraft.draftKey = sessionDraftKey;
+        setLocalPromptAttempts(previous => previous.map(attempt =>
+          attempt.bucketId === currentActiveTabId ? { ...attempt, bucketId: session.id, draftKey: sessionDraftKey } : attempt
+        ));
         setActiveTabId(session.id);
         return sessId;
       } catch (err) {
@@ -4240,8 +4985,97 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
       }
     };
 
+    if (nativeCommand) {
+      const { name, argument } = nativeCommand;
+      const updateGoal = (goal: CodexGoal | null | undefined, key: string, id: string) => {
+        if (!goal) {
+          Alert.alert(t("aiPanel.codexGoal"), t("aiPanel.codexNoGoal"));
+          return;
+        }
+        const statusLabel = t("aiPanel.codexGoalStates." + goal.status, { defaultValue: goal.status });
+        const toggle = goal.status === "active" ? "pause" : "resume";
+        Alert.alert(t("aiPanel.codexGoal"), [goal.objective, statusLabel,
+          goal.tokenBudget != null ? `${goal.tokensUsed} / ${goal.tokenBudget} tokens` : null,
+        ].filter(Boolean).join("\n\n"), [
+          { text: t("common.cancel"), style: "cancel" },
+          { text: t("aiPanel.codexEditGoal"), onPress: () => {
+            changeDraft(key, draft => ({ ...draft, text: "/goal " + goal.objective }));
+            inputRef.current?.focus();
+          } },
+          { text: t("aiPanel.codexCommands.goal-" + toggle), onPress: () => {
+            void ai.runCodexCommand(id, "goal", toggle).then(result => updateGoal(result.goal, key, id))
+              .catch(error => Alert.alert(t("common.error"), error.message));
+          } },
+        ]);
+      };
+      if (name !== "goal" && name !== "review" && name !== "fork" && name !== "compact") return;
+      if (!sessId && (name !== "goal" || !argument || ["edit", "pause", "resume", "clear"].includes(argument))) {
+        Alert.alert(t("common.error"), t("aiPanel.codexCommandNeedsChat"));
+        return;
+      }
+      if (attachments.length && (name === "review" || (name === "goal" && argument && !["edit", "pause", "resume", "clear"].includes(argument)))) {
+        Alert.alert(t("common.error"), t("aiPanel.codexCommandAttachments"));
+        return;
+      }
+      if (name !== "goal" && isActiveSessionStreaming) {
+        Alert.alert(t("common.error"), t("aiPanel.codexCommandBusy"));
+        return;
+      }
+      if (name === "review" && !argument) {
+        const scope = await new Promise<"workingTree" | "custom" | null>(resolve => Alert.alert(
+          t("aiPanel.codexReview"), t("aiPanel.codexReviewScope"), [
+            { text: t("common.cancel"), style: "cancel", onPress: () => resolve(null) },
+            { text: t("aiPanel.codexReviewCustom"), onPress: () => resolve("custom") },
+            { text: t("aiPanel.codexReviewWorkingTree"), onPress: () => resolve("workingTree") },
+          ], { cancelable: true, onDismiss: () => resolve(null) },
+        ));
+        if (!scope) return;
+        if (scope === "custom") {
+          setInputText("/review ");
+          inputRef.current?.focus();
+          return;
+        }
+      }
+      try {
+        const id = await ensureSession();
+        if (!id) return;
+        if (name === "goal" && argument && !["edit", "pause", "resume", "clear"].includes(argument)) {
+          const { goal } = await ai.runCodexCommand(id, "goal");
+          if (goal && goal.objective !== argument) {
+            const replace = await new Promise<boolean>(resolve => Alert.alert(
+              t("aiPanel.codexReplaceGoal"), goal.objective, [
+                { text: t("common.cancel"), style: "cancel", onPress: () => resolve(false) },
+                { text: t("aiPanel.codexReplace"), onPress: () => resolve(true) },
+              ], { cancelable: true, onDismiss: () => resolve(false) },
+            ));
+            if (!replace) return;
+          }
+        }
+        const result = await ai.runCodexCommand(id, name, argument);
+        changeDraft(submittedDraft.draftKey, draft => draft.text === draftText ? { ...draft, text: "" } : draft);
+        if (name === "goal") {
+          if (argument === "edit" && result.goal) {
+            changeDraft(submittedDraft.draftKey, draft => ({ ...draft, text: "/goal " + result.goal!.objective }));
+            inputRef.current?.focus();
+          } else if (argument === "clear") {
+            Alert.alert(t("aiPanel.codexGoal"), t("aiPanel.codexNoGoal"));
+          } else {
+            updateGoal(result.goal, submittedDraft.draftKey, id);
+          }
+        }
+        if (result.session) {
+          setSessionTabs(previous => mergeSessionTabs(previous, [{ ...result.session!, backend: "codex" }]));
+          setActiveTabId(result.session.id);
+        }
+        void refreshSessionMessagesRef.current(id, "codex", true, true);
+      } catch (error) {
+        Alert.alert(t("common.error"), error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+
     // Handle slash commands
-    if (text.startsWith("/") && !pendingImage) {
+    if (!pocketServer && text.startsWith("/") && !attachments.length) {
       const ensured = await ensureSession();
       if (!ensured) return;
       markSessionAsUserActive(ensured, messageBackend);
@@ -4281,10 +5115,13 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
               messageBackend,
               undefined,
               getCodexPromptOptions(),
+              followUp,
             );
             setSessionActivityLabels((prev) => ({ ...prev, [ensured]: i18n.t('aiPanel.activityThinking') }));
+            setSessionStatus(ensured, "running");
             setStreamingBySession((prev) => ({ ...prev, [ensured]: true }));
         }
+        clearSubmittedDraft(submittedDraft);
       } catch (err) {
         Alert.alert(t('common.error'), (err as Error).message);
       }
@@ -4292,100 +5129,132 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
     }
 
     // Regular prompt
-    try {
-      const optimisticMessageId = `opt-${Date.now()}`;
-      const optimisticCreatedAt = Date.now();
-      const optimisticParts: AIPart[] = [];
-      if (pendingImage) {
-        optimisticParts.push({
-          type: "file",
-          mime: pendingImage.mime,
-          filename: pendingImage.filename,
-          url: pendingImage.url,
-        });
-      }
-      if (displayText) {
-        optimisticParts.push({ type: "text", text: displayText } as AIPart);
-      }
-      const optimisticMsg: AIMessage = {
-        id: optimisticMessageId,
-        role: "user",
-        parts: optimisticParts,
-        metadata: {
-          localStatus: "sending",
-          clientCreatedAt: optimisticCreatedAt,
+    const bucketId = sessId ?? localDraftTabId;
+    if (!bucketId) return;
+    const submissionId = pocketServer ? randomUUID() : undefined;
+    const created = Date.now();
+    const optimisticParts: AIPart[] = attachments.map(file => ({ ...file }));
+    if (displayText) optimisticParts.push({ type: "text", text: displayText });
+    const optimisticMsg: AIMessage = {
+      id: `opt-${randomUUID()}`,
+      role: "user",
+      parts: optimisticParts,
+      metadata: { localStatus: "sending", clientSubmissionId: submissionId, clientCreatedAt: created },
+      time: { created, updated: created },
+    };
+    const updateAttempt = (localStatus: "sent" | "failed" | "outcome-unknown", sendError?: string, confirmedId = submissionId) => {
+      setLocalPromptAttempts(previous => previous.map(attempt => attempt.message.id !== optimisticMsg.id ? attempt : {
+        ...attempt,
+        message: {
+          ...attempt.message,
+          metadata: { ...optimisticMsg.metadata, localStatus, clientSubmissionId: confirmedId, sendError },
         },
-        time: {
-          created: optimisticCreatedAt,
-          updated: optimisticCreatedAt,
-        },
-      };
-      autoFollowRef.current = true;
-      isNearBottomRef.current = true;
-      setShowScrollToBottom(false);
-      const optimisticBucketId = sessId ?? localDraftTabId;
-      if (!optimisticBucketId) {
-        Alert.alert(t('common.error'), t('aiPanel.failedPrepareSession'));
-        return;
-      }
-      setMessagesMap((prev) => ({
-        ...prev,
-        [optimisticBucketId]: [...(prev[optimisticBucketId] || []), optimisticMsg],
       }));
-      scrollToLatest(true, true);
+    };
+    keepBottomOnResizeRef.current = true;
+    isNearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    setLocalPromptAttempts(previous => [...previous, { bucketId, message: optimisticMsg, ...submittedDraft }]);
+    scrollToLatest(true, true);
 
+    try {
+      const uploads: AIFileAttachment[] = [];
+      const documents: { name: string; content: string }[] = [];
+      let documentBytes = 0;
+      for (const file of attachments) {
+        if (messageBackend === "codex" && !file.mime.startsWith("image/")) {
+          const name = file.filename || t("aiPanel.attachment");
+          const info = await FileSystem.getInfoAsync(file.url);
+          if (!info.exists || info.isDirectory) throw new Error(t("aiPanel.failedPickFile"));
+          documentBytes += info.size;
+          if (documentBytes > TEXT_ATTACHMENT_LIMIT) throw new Error(t("aiPanel.textAttachmentTooLarge"));
+          const content = await FileSystem.readAsStringAsync(file.url, { encoding: FileSystem.EncodingType.UTF8 });
+          if (/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFD]/.test(content)) {
+            throw new Error(t("aiPanel.codexAttachmentType", { name }));
+          }
+          documents.push({ name, content });
+        } else {
+          uploads.push({
+            ...file,
+            url: `data:${file.mime};base64,${await FileSystem.readAsStringAsync(file.url, { encoding: FileSystem.EncodingType.Base64 })}`,
+          });
+        }
+      }
+      if (documents.length) {
+        const context = documents.map(({ name, content }) => {
+          const safeName = name.replace(/[<>"\r\n]/g, "_");
+          return `<file path="${safeName}">\n${content}\n</file>`;
+        }).join("\n");
+        text = `${context}\n\n${text}${text ? "\n\n" : ""}${t("aiPanel.sentDocuments", { names: documents.map(file => file.name).join(", ") })}`;
+      }
       const ensured = await ensureSession();
       if (!ensured) {
-        setMessagesMap((prev) => ({
-          ...prev,
-          [optimisticBucketId]: (prev[optimisticBucketId] || []).filter((msg) => msg.id !== optimisticMessageId),
-        }));
+        updateAttempt("failed");
         return;
       }
       markSessionAsUserActive(ensured, messageBackend);
 
-      await ai.sendPrompt(
+      const confirmedId = await ai.sendPrompt(
         ensured,
         text,
         getModelRef(),
         selectedAgentForBackend,
         messageBackend,
-        pendingImage ? [pendingImage] : undefined,
-        getCodexPromptOptions(),
+        uploads.length ? uploads : undefined,
+        inlinePlan ? { ...getCodexPromptOptions(), mode: "plan" } : getCodexPromptOptions(),
+        followUp,
+        submissionId,
+        messageBackend === "codex" ? selectedSkills.filter(skill =>
+          [...displayText.matchAll(/(?:^|\s)\$([\w:.-]+)/g)].some(match => match[1] === skill.name)
+        ).map(({ name, path }) => ({ name, path })) : undefined,
       );
-      setMessagesMap((prev) => {
-        const committedBucketId = ensured;
-        const sessionMessages = prev[committedBucketId] || [];
-        const idx = sessionMessages.findIndex((m) => m.id === optimisticMessageId);
-        if (idx < 0) return prev;
-        const updated = [...sessionMessages];
-        const existing = updated[idx];
-        if (!existing) return prev;
-        const committedAt = existing.time?.created ?? existing.time?.updated ?? optimisticCreatedAt;
-        updated[idx] = {
-          ...existing,
-          metadata: {
-            ...(existing.metadata || {}),
-            localStatus: "sent",
-            clientCreatedAt: committedAt,
-          },
-          time: existing.time ?? { created: committedAt, updated: committedAt },
-        };
-        return { ...prev, [committedBucketId]: updated };
-      });
-      setSessionActivityLabels((prev) => ({ ...prev, [ensured]: i18n.t('aiPanel.activityThinking') }));
-      setStreamingBySession((prev) => ({ ...prev, [ensured]: true }));
-      setPendingImage(null);
-    } catch (err) {
-      const fallbackBucketId = sessId ?? localDraftTabId;
-      if (fallbackBucketId) {
-        setMessagesMap((prev) => ({
-          ...prev,
-          [fallbackBucketId]: (prev[fallbackBucketId] || []).filter((msg) => !msg.id.startsWith("opt-")),
-        }));
+      if (pocketServer) {
+        updateAttempt("sent", undefined, confirmedId);
+      } else {
+        setLocalPromptAttempts(previous => previous.filter(attempt => attempt.message.id !== optimisticMsg.id));
+        const sent = { ...optimisticMsg, metadata: { ...optimisticMsg.metadata, localStatus: "sent" } };
+        setMessagesMap(previous => ({ ...previous, [ensured]: [...(previous[ensured] || []), sent] }));
       }
-      Alert.alert(t('common.error'), (err as Error).message);
+      if (!followUp) {
+        setSessionActivityLabels((prev) => ({ ...prev, [ensured]: i18n.t('aiPanel.activityThinking') }));
+        setSessionStatus(ensured, "running");
+        setStreamingBySession((prev) => ({ ...prev, [ensured]: true }));
+      }
+      clearSubmittedDraft(submittedDraft);
+    } catch (error) {
+      // The composer keeps the original text and attachments until acceptance.
+      if (error instanceof PromptOutcomeUnknownError && error.submissionId === submissionId) {
+        updateAttempt("outcome-unknown");
+      } else {
+        updateAttempt("failed", error instanceof Error ? error.message : String(error));
+      }
+      if (followUp && sessId) void refreshSessionMessagesRef.current(sessId, messageBackend, false, true);
     }
+  };
+
+  const sendMessage = async () => {
+    if (!canSendPrompt || submittingPromptRef.current || (activeSessionId && stoppingSessionIdsRef.current.has(activeSessionId))) return;
+    submittingPromptRef.current = true;
+    setSubmittingPrompt(true);
+    try {
+      await submitMessage(inputText, pendingAttachments, isActiveSessionStreaming);
+    } catch (error) {
+      Alert.alert(t("common.error"), error instanceof Error ? error.message : String(error));
+    } finally {
+      submittingPromptRef.current = false;
+      setSubmittingPrompt(false);
+    }
+  };
+
+  const chooseSkill = (skill: CodexSkill) => {
+    changeDraft(draftKey, draft => ({
+      ...draft,
+      text: (skillMention ? draft.text.slice(0, draft.text.length - skillMention[0].trimStart().length)
+        : draft.text + (draft.text && !/\s$/.test(draft.text) ? " " : "")) + `$${skill.name} `,
+      skills: [...draft.skills.filter(selected => selected.name !== skill.name), skill],
+    }));
+    setSkillsOpen(false);
+    inputRef.current?.focus();
   };
 
   const animateInputHeight = useCallback((nextHeight: number) => {
@@ -4443,7 +5312,7 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
     }
     setAtMentionActive(false);
     setAtMentionQuery("");
-  }, [animateInputHeight]);
+  }, [animateInputHeight, setInputText]);
 
   const selectFileMention = useCallback((filePath: string) => {
     const fileName = filePath.split("/").pop() ?? filePath;
@@ -4458,11 +5327,11 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
     });
     setAtMentionActive(false);
     setAtMentionQuery("");
-  }, []);
+  }, [setInputText, setTaggedFiles]);
 
   const removeTaggedFile = useCallback((path: string) => {
     setTaggedFiles((prev) => prev.filter((f) => f.path !== path));
-  }, []);
+  }, [setTaggedFiles]);
 
   const enterVoiceMode = useCallback(async () => {
     if (isVoiceBusy) return;
@@ -4473,7 +5342,6 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
       voiceWaveIntervalRef.current = null;
     }
     resetEqualizer();
-    setInputText("");
     animateInputHeight(52);
     setActiveSheet(null);
     Keyboard.dismiss();
@@ -4549,7 +5417,7 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
         Alert.alert(t('aiPanel.voiceInputTitle'), t('aiPanel.noSpeechDetected'));
         return;
       }
-      setInputText(transcribed);
+      setInputText(current => current ? current + "\n" + transcribed : transcribed);
     } catch (err) {
       console.error("Voice transcription error:", err);
       Alert.alert(t('aiPanel.voiceInputTitle'), (err as Error).message || t('aiPanel.failedTranscribe'));
@@ -4600,15 +5468,9 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
     };
   }, [clearScheduledScroll]);
 
-  useEffect(() => {
-    if (!pendingImage) {
-      setPendingImageViewerVisible(false);
-    }
-  }, [pendingImage]);
-
   // Stop streaming
   const handleStop = async () => {
-    if (activeSessionId) {
+    if (activeSessionId && !submittingPromptRef.current) {
       const activeTab = tabs.find((t) => t.id === activeTabId);
       await abortSessionGracefully(activeSessionId, activeTab?.backend ?? "opencode");
     }
@@ -4631,11 +5493,7 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
     : t('aiPanel.activityThinking');
 
   const listData = useMemo(() => {
-    const items: Array<
-      | { type: "message"; data: AIMessage }
-      | { type: "error"; data: string; id: string }
-      | { type: "thinking"; id: string; label: string }
-    > = [];
+    const items: MessageListItem[] = [];
     for (const msg of renderedMessages) {
       items.push({ type: "message", data: msg });
     }
@@ -4679,7 +5537,7 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
   );
 
   // Render list item
-  const renderListItem = useCallback(({ item }: { item: any }) => {
+  const renderListItem = useCallback(({ item }: { item: MessageListItem }) => {
     if (item.type === "error") {
       return <ErrorMessageView text={item.data} />;
     }
@@ -4692,12 +5550,13 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
         colors={colors}
         fonts={fonts}
         radius={radius}
+        chatSkin={isChatSkin}
         showDetailedView={showDetailedView}
         pendingPermission={pendingPermission}
         onPermissionReply={handlePermissionReply}
       />
     );
-  }, [colors, fonts, radius, showDetailedView, pendingPermission, handlePermissionReply]);
+  }, [colors, fonts, radius, isChatSkin, showDetailedView, pendingPermission, handlePermissionReply]);
 
   const handleDetailedViewAction = useCallback(() => {
     setShowDetailedView((prev) => !prev);
@@ -4711,32 +5570,162 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
   const hasContent = listData.length > 0;
   const messagesBottomInset = 16;
 
+  const handleMessagesLayout = useCallback(({ nativeEvent }: LayoutChangeEvent) => {
+    const { height } = nativeEvent.layout;
+    const previousHeight = listViewportHeightRef.current;
+    if (height <= 0 || height === previousHeight) return;
+    listViewportHeightRef.current = height;
+    if (!isActive || userDraggingMessagesRef.current) return;
+    if (keepBottomOnResizeRef.current) {
+      scrollToLatest(false, true);
+      return;
+    }
+    const list = messagesListRef.current;
+    if (!list || previousHeight <= 0) return;
+    // Preserve the content coordinate at the bottom of the viewport. Keyboard
+    // animation can resize it again before the previous scroll event arrives.
+    const previousOffset = pendingHistoryOffsetRef.current ?? list.getAbsoluteLastScrollOffset();
+    const offset = Math.max(0, Math.min(previousOffset + previousHeight - height, getBottomScrollOffset()));
+    pendingHistoryOffsetRef.current = offset;
+    scheduleMessageScroll(() => Math.min(offset, getBottomScrollOffset()), false, true);
+  }, [getBottomScrollOffset, isActive, scheduleMessageScroll, scrollToLatest]);
+
   useEffect(() => {
-    if (!hasContent) return;
-    if (!isNearBottomRef.current) return;
-    scrollToLatest(false);
-  }, [messagesBottomInset, hasContent, scrollToLatest]);
+    if (hasContent && isNearBottomRef.current) scrollToLatest(false);
+  }, [hasContent, scrollToLatest]);
 
   useEffect(() => {
     // Only register persisted sessions in the sidebar. Draft tabs should stay local
     // to the panel until the user actually sends the first prompt.
     const sessionItems = tabs
       .filter((t) => !!t.sessionId)
-      .map((t) => ({ id: t.id, title: t.title, backend: t.backend }));
+      .map((t) => ({
+        id: t.id,
+        title: t.title,
+        backend: t.backend,
+        status: sessionStatuses[t.sessionId!] ?? "completed",
+        connectionId: activeConnectionId ?? undefined,
+        connectionLabel: activeConnectionId
+          ? (pocketServer
+              ? pocketConnectionLabel({ origin: pocketServer, root: capabilities?.rootDir })
+              : "Lunel Connect")
+          : undefined,
+        sessionId: t.sessionId!,
+        updatedAt: t.updatedAt,
+      }));
     register('ai', {
       sessions: sessionItems,
-      activeSessionId: tabs.some((t) => t.id === activeTabId && !!t.sessionId) ? activeTabId : null,
+      activeSessionId: activeTab?.sessionId ?? null,
       loading: status === 'connected' && (!isInitialized || isInitialSessionsLoading),
       onSessionPress: handleTabPress,
-      onSessionClose: deleteTab,
-      onSessionRename: renameTab,
+      onSessionClose: pocketServer ? undefined : deleteTab,
+      onSessionRename: pocketServer ? undefined : renameTab,
       onCreateSession: createNewTab,
       onReconnectRefreshSession: reconnectRefreshSession,
       onReconnectRefreshAll: reconnectRefreshAll,
     });
-  }, [tabs, activeTabId, status, isInitialized, isInitialSessionsLoading, register, handleTabPress, deleteTab, renameTab, createNewTab, reconnectRefreshSession, reconnectRefreshAll]);
+  }, [tabs, activeTab, activeTabId, status, pocketServer, activeConnectionId, capabilities?.rootDir, isInitialized, isInitialSessionsLoading, sessionStatuses, register, handleTabPress, deleteTab, renameTab, createNewTab, reconnectRefreshSession, reconnectRefreshAll]);
 
   useEffect(() => () => unregister('ai'), [unregister]);
+
+  const selectModel = (id: string) => {
+    if (pocketServer) updatePocketOptions({ model: id === inheritedModel ? undefined : id, reasoningEffort: undefined });
+    else setSelectedModelByBackend(prev => ({ ...prev, [activeBackend]: id }));
+  };
+  const selectChatSkinModel = (id: string) => {
+    if (pocketServer) {
+      if (id === inheritedModel) {
+        updatePocketOptions({ model: undefined, reasoningEffort: undefined });
+        return;
+      }
+      const model = parseModelOptionId(id);
+      const next = providers.find(provider => provider.id === model?.providerID);
+      const supported = model && next?.models?.[model.modelID]?.supportedReasoningEfforts;
+      updatePocketOptions({
+        model: id,
+        reasoningEffort: supported?.some(effort => effort.reasoningEffort === selectedReasoning)
+          ? selectedReasoning : undefined,
+      });
+    } else {
+      selectModel(id);
+    }
+  };
+  const changeReasoning = (id: string) => {
+    if (pocketServer) {
+      if (id && !selectedModel) {
+        if (effectiveModel) updatePocketOptions({ model: effectiveModel, reasoningEffort: id });
+        return;
+      }
+      updatePocketOptions({ reasoningEffort: id || undefined });
+    } else {
+      setCodexReasoningEffort(id);
+    }
+  };
+  const selectAgent = (id: string) => setSelectedAgentByBackend(prev => ({ ...prev, [activeBackend]: id }));
+  const permissionOptions: TurnPermissionOption[] = [
+    {
+      id: "default",
+      label: t(pocketServer ? "aiPanel.pocketCurrentPermissions" : "aiPanel.permissionDefault"),
+      description: t("aiPanel.permissionDefaultDesc"),
+    },
+    ...(pocketServer ? [
+      { id: "read-only", label: t("aiPanel.pocketReadOnly"), description: t("aiPanel.permissionReadOnlyDesc") },
+      { id: "workspace-write", label: t("aiPanel.pocketWorkspaceWrite"), description: t("aiPanel.permissionWorkspaceDesc") },
+    ] as const : []),
+    {
+      id: "full-access",
+      label: t("aiPanel.permissionFullAccess"),
+      description: t("aiPanel.permissionFullAccessDesc"),
+    },
+  ];
+  const defaultEffort = selectedModelInfo?.defaultReasoningEffort;
+  const resetEffort = pocketServer
+    ? (pocketOptions?.reasoningEffort ? () => changeReasoning("") : undefined)
+    : (defaultEffort && defaultEffort !== selectedReasoning ? () => changeReasoning(defaultEffort) : undefined);
+  const tuningModels = pocketServer && inheritedModel && !modelOptions.some(model => model.id === inheritedModel)
+    ? [{ id: inheritedModel, name: parseModelOptionId(inheritedModel)?.modelID ?? inheritedModel }, ...modelOptions]
+    : modelOptions;
+
+  const headerMenu = (
+    <View style={isChatSkin ? undefined : styles.headerMenuWrapper}>
+      <MenuView
+        shouldOpenOnLongPress={false}
+        preferredMenuAnchorPosition="bottom"
+        onPressAction={({ nativeEvent }) => {
+          if (nativeEvent.event === "toggle-detailed-view") {
+            handleDetailedViewAction();
+            return;
+          }
+          if (nativeEvent.event === "delete-session") {
+            handleDeleteActiveSession();
+          }
+        }}
+        actions={[
+          {
+            id: "toggle-detailed-view",
+            title: t('aiPanel.menuToggleView'),
+            state: showDetailedView ? "on" : "off",
+          },
+          ...(activeTab && !pocketServer ? [{
+            id: "delete-session",
+            title: t('aiPanel.menuDeleteSession'),
+            attributes: {
+              destructive: true,
+            } as const,
+          }] : []),
+        ]}
+      >
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityLabel={t('themeSettings.chatSkinOptions')}
+          style={[styles.headerMenuButton, isChatSkin && styles.skinMenuButton]}
+          activeOpacity={0.7}
+        >
+          <EllipsisVertical size={isChatSkin ? 19 : 22} color={colors.fg.muted} strokeWidth={2} />
+        </TouchableOpacity>
+      </MenuView>
+    </View>
+  );
 
   return (
     <Animated.View
@@ -4760,7 +5749,7 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
         />
       )}
 
-      {pendingQuestion && (
+      {pendingQuestion && (!pocketServer || pendingQuestion.sessionID === activeSessionId) && (
         <QuestionDialog
           questionRequest={pendingQuestion}
           colors={colors}
@@ -4816,53 +5805,27 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
         </View>
       </InfoSheet>
 
-      {/* Header */}
-      <Header
-        title={
-          activeTab
-            ? formatBackendSessionTitle(activeTab.backend, activeTab.title)
-            : pendingBackend
-              ? formatBackendSessionTitle(pendingBackend)
-              : "AI"
-        }
-        colors={colors}
-        showBottomBorder={tabs.length > 0}
-        rightAccessory={(
-          <View style={styles.headerMenuWrapper}>
-            <MenuView
-              shouldOpenOnLongPress={false}
-              preferredMenuAnchorPosition="bottom"
-              onPressAction={({ nativeEvent }) => {
-                if (nativeEvent.event === "toggle-detailed-view") {
-                  handleDetailedViewAction();
-                  return;
-                }
-                if (nativeEvent.event === "delete-session") {
-                  handleDeleteActiveSession();
-                }
-              }}
-              actions={[
-                {
-                  id: "toggle-detailed-view",
-                  title: t('aiPanel.menuToggleView'),
-                  state: showDetailedView ? "on" : "off",
-                },
-                ...(activeTab ? [{
-                  id: "delete-session",
-                  title: t('aiPanel.menuDeleteSession'),
-                  attributes: {
-                    destructive: true,
-                  } as const,
-                }] : []),
-              ]}
-            >
-              <TouchableOpacity style={styles.headerMenuButton} activeOpacity={0.7}>
-                <EllipsisVertical size={22} color={colors.fg.muted} strokeWidth={2} />
-              </TouchableOpacity>
-            </MenuView>
-          </View>
-        )}
-      />
+      {isChatSkin ? (
+        <ChatSkinHeader
+          backend={formatBackendSessionTitle(activeBackend)}
+          title={activeTab?.sessionId ? activeTab.title : undefined}
+          onNewChat={createNewTab}
+          menu={headerMenu}
+        />
+      ) : (
+        <Header
+          title={
+            activeTab
+              ? formatBackendSessionTitle(activeTab.backend, activeTab.title)
+              : pendingBackend
+                ? formatBackendSessionTitle(pendingBackend)
+                : "AI"
+          }
+          colors={colors}
+          showBottomBorder={tabs.length > 0}
+          rightAccessory={headerMenu}
+        />
+      )}
 
       {/* Content */}
       <View style={{ flex: 1, position: "relative" }}>
@@ -4879,7 +5842,7 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
           <Loading color={colors.fg.muted} />
         ) : isInitialSessionsLoading && tabs.length === 0 ? (
           <Loading color={colors.fg.muted} />
-        ) : tabs.length === 0 && !pendingBackend ? (
+        ) : tabs.length === 0 && !pendingBackend && !(isChatSkin && pocketServer) ? (
           <View
             style={{
               flex: 1,
@@ -4918,7 +5881,7 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
         ) : (
           <View style={{ flex: 1 }}>
             {/* Messages or Welcome Screen */}
-            <View style={{ flex: 1 }}>
+            <View style={{ flex: 1, minHeight: 0 }} onLayout={handleMessagesLayout}>
             {isActiveSessionLoading ? (
               <AISkeleton colors={colors} paddingTop={0} />
             ) : hasContent ? (
@@ -4927,15 +5890,11 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
                 data={listData}
                 keyExtractor={(item) => item.type === "message" ? item.data.id : item.id}
                 renderItem={renderListItem}
-                estimatedItemSize={140}
                 style={{ flex: 1 }}
                 indicatorStyle="default"
-                onLayout={(e) => {
-                  listViewportHeightRef.current = e.nativeEvent.layout.height;
-                }}
                 contentContainerStyle={{
-                  paddingHorizontal: 16,
-                  paddingTop: 18,
+                  paddingHorizontal: isChatSkin ? 20 : 16,
+                  paddingTop: isChatSkin ? 10 : 18,
                   paddingBottom: messagesBottomInset,
                 }}
                 onContentSizeChange={(_, contentHeight) => {
@@ -4948,39 +5907,57 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
                 }}
                 onScrollBeginDrag={() => {
                   userDraggingMessagesRef.current = true;
+                  pendingHistoryOffsetRef.current = null;
+                  clearScheduledScroll();
                 }}
                 onScrollEndDrag={() => {
                   userDraggingMessagesRef.current = false;
+                }}
+                onMomentumScrollBegin={() => {
+                  userDraggingMessagesRef.current = true;
+                  pendingHistoryOffsetRef.current = null;
+                  clearScheduledScroll();
                 }}
                 onMomentumScrollEnd={() => {
                   userDraggingMessagesRef.current = false;
                 }}
                 onScroll={(e) => {
                   const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+                  const pendingOffset = pendingHistoryOffsetRef.current;
+                  if (pendingOffset !== null &&
+                    Math.abs(layoutMeasurement.height - listViewportHeightRef.current) < 1 &&
+                    Math.abs(contentOffset.y - Math.min(pendingOffset, getBottomScrollOffset())) < 1) {
+                    pendingHistoryOffsetRef.current = null;
+                  }
                   const distanceFromBottom = contentSize.height - layoutMeasurement.height - contentOffset.y;
                   const nearBottom = distanceFromBottom <= 24;
-                  if (!nearBottom && isActiveSessionStreaming && userDraggingMessagesRef.current) {
-                    autoFollowRef.current = false;
-                  }
-                  if (nearBottom) {
-                    autoFollowRef.current = true;
+                  // A smaller viewport can temporarily report a larger distance from the bottom.
+                  // Only a scroll gesture should release the bottom anchor.
+                  if (nearBottom || userDraggingMessagesRef.current) {
+                    keepBottomOnResizeRef.current = nearBottom;
                   }
                   isNearBottomRef.current = nearBottom;
                   setShowScrollToBottom(!nearBottom);
                 }}
-                scrollEventThrottle={100}
+                scrollEventThrottle={16}
                 keyboardDismissMode="on-drag"
                 ListFooterComponent={null}
               />
             ) : (
               <Pressable style={{ flex: 1 }} onPress={() => { inputRef.current?.blur(); Keyboard.dismiss(); }}>
-                <View style={styles.logoContainer}>
-                  <View style={[styles.logoWrapper, { marginBottom: activeBackend === "codex" ? 8 : 0 }]}>
-                    {activeBackend === "codex"
-                      ? <Codex size={64} color={colors.fg.default} />
-                      : <OpenCode size={68} color={colors.fg.default} />}
-                  </View>
-                  <Text style={{ color: colors.fg.muted, fontSize: 17, fontFamily: "PublicSans_500Medium", textAlign: "center", marginTop: 14, paddingHorizontal: 24 }}>
+                <View style={[styles.logoContainer, isChatSkin && styles.skinWelcome]}>
+                  {isChatSkin ? (
+                    <View style={[styles.skinWelcomeIcon, { backgroundColor: colors.accent.default + "1A" }]}>
+                      <Sparkle size={28} color={colors.accent.default} strokeWidth={1.7} />
+                    </View>
+                  ) : (
+                    <View style={[styles.logoWrapper, { marginBottom: activeBackend === "codex" ? 8 : 0 }]}>
+                      {activeBackend === "codex"
+                        ? <Codex size={64} color={colors.fg.default} />
+                        : <OpenCode size={68} color={colors.fg.default} />}
+                    </View>
+                  )}
+                  <Text style={{ color: isChatSkin ? colors.fg.default : colors.fg.muted, fontSize: isChatSkin ? 23 : 17, fontFamily: isChatSkin ? fonts.sans.semibold : "PublicSans_500Medium", textAlign: "center", marginTop: 14, paddingHorizontal: 24 }}>
                     {t('aiPanel.welcomeMessage')}
                   </Text>
                 </View>
@@ -4995,6 +5972,40 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
               style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: composerBottomOffset + 24 }}
               pointerEvents="none"
             />
+            {activeBackend === "codex" && !isVoiceMode && !submittingPrompt && !activeSheet && (
+              showSkillMenu ? (
+                <CodexComposerMenu
+                  bottom={composerBottomOffset + 18}
+                  notice={skillCatalog.notice ?? (skillMention && !skillCatalog.rows.some(skill =>
+                    [skill.label, skill.name].some(label => label.toLowerCase().includes(skillMention[1].toLowerCase()))
+                  ) ? t("aiPanel.codexNoMatchingSkills") : undefined)}
+                  onClose={() => { setSkillsOpen(false); inputRef.current?.blur(); }}
+                  rows={skillCatalog.rows.filter(skill => {
+                    const query = skillMention?.[1].toLowerCase() ?? "";
+                    return skill.name.toLowerCase().includes(query) || skill.label.toLowerCase().includes(query);
+                  }).map(skill => ({
+                    id: skill.path, label: skill.label, detail: skill.description, select: () => chooseSkill(skill),
+                  }))}
+                />
+              ) : composerFocused && suggestCodexCommands(inputText).length > 0 ? (
+                <CodexComposerMenu
+                  bottom={composerBottomOffset + 18}
+                  rows={suggestCodexCommands(inputText).map(command => ({
+                    id: command.text,
+                    label: command.text,
+                    detail: t("aiPanel.codexCommands." + command.description),
+                    select: () => {
+                      if (command.text === "/skills") {
+                        setInputText("");
+                        setSkillsOpen(true);
+                      } else {
+                        setInputText(command.text + (command.appendSpace ? " " : ""));
+                      }
+                    },
+                  }))}
+                />
+              ) : null
+            )}
             {/* @ file mention dropdown */}
             {atMentionActive && (() => {
               if (!workspaceFilesLoading && workspaceFileMatches.length === 0) return null;
@@ -5068,10 +6079,11 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
               pointerEvents="auto"
               style={[
                 styles.inputContainer,
+                isChatSkin && styles.skinComposer,
                 {
                   backgroundColor: colors.bg.raised,
                   borderColor: colors.border.main,
-                  borderRadius: 12,
+                  borderRadius: isChatSkin ? 24 : 12,
                   borderCurve: 'continuous',
                   zIndex: showAttachMenu ? 200 : 10,
                 },
@@ -5081,130 +6093,134 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
                 setComposerHeight(height);
               }}
             >
+              {pendingAttachments.length > 0 && (
+                <ScrollView
+                  horizontal
+                  keyboardShouldPersistTaps="handled"
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.attachmentStrip}
+                >
+                  {pendingAttachments.map(attachment => (
+                    <PendingAttachmentPreview key={attachment.url} attachment={attachment} onRemove={removePendingAttachment} />
+                  ))}
+                </ScrollView>
+              )}
               <TextInput
                 ref={inputRef}
                 style={[
                   styles.input,
+                  isChatSkin && styles.skinInput,
                   {
                     color: colors.fg.default,
                     fontFamily: fonts.sans.regular,
+                    fontSize: isChatSkin ? 16 : 14,
                   },
                 ]}
                 placeholder={t('aiPanel.inputPlaceholder')}
                 placeholderTextColor={colors.fg.subtle}
                 value={inputText}
-                editable={!isVoiceMode}
+                editable={!isVoiceMode && drafts !== null}
                 pointerEvents={isVoiceMode ? "none" : "auto"}
                 onChangeText={handleInputChange}
+                onFocus={() => setComposerFocused(true)}
+                onBlur={() => setComposerFocused(false)}
                 multiline
                 scrollEnabled={inputHeight >= 160}
                 onContentSizeChange={(e) => animateInputHeight(e.nativeEvent.contentSize.height)}
-                onFocus={() => setInputFocused(true)}
-                onBlur={() => setInputFocused(false)}
-                onSubmitEditing={() => {
-                  sendMessage().catch((err) => {
-                    console.error("Send message error:", err);
-                  });
-                }}
+                onSubmitEditing={sendMessage}
                 blurOnSubmit={false}
               />
 
-              {pendingImage ? (
-                <View
-                  style={{
-                    marginTop: 8,
-                    marginBottom: 4,
-                    alignSelf: "flex-start",
-                    borderRadius: radius.lg,
-                    overflow: "hidden",
-                  }}
-                >
-                  <View style={{ position: "relative" }}>
-                    <TouchableOpacity
-                      onPress={() => setPendingImageViewerVisible(true)}
-                      activeOpacity={0.82}
-                    >
-                      <Image
-                        source={{ uri: pendingImage.url }}
-                        style={{ width: 88, height: 88, borderRadius: 4, backgroundColor: colors.bg.raised }}
-                        resizeMode="cover"
-                      />
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      onPress={() => {
-                        setPendingImageViewerVisible(false);
-                        setPendingImage(null);
-                      }}
-                      activeOpacity={0.7}
-                      style={{
-                        position: "absolute",
-                        right: 6,
-                        bottom: 6,
-                        width: 24,
-                        height: 24,
-                        borderRadius: 12,
-                        backgroundColor: colors.bg.base,
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                    >
-                      <X size={14} color={colors.fg.default} strokeWidth={2.2} />
-                    </TouchableOpacity>
-                  </View>
-                  <MediaViewer
-                    visible={pendingImageViewerVisible}
-                    imageUri={pendingImage.url}
-                    onClose={() => setPendingImageViewerVisible(false)}
-                  />
-                </View>
-              ) : null}
-
-              <View style={styles.composerBottomBar}>
+              <View style={[
+                styles.composerBottomBar,
+                isChatSkin && styles.skinComposerBottomBar,
+              ]}>
                 <View pointerEvents={isVoiceMode ? "none" : "auto"} style={styles.composerRow}>
                   {/* Left group: attachment + model + codex prefs */}
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, overflow: "hidden" }}>
-                    <TouchableOpacity
-                      style={[styles.actionButton, { borderRadius: 8, overflow: "visible", flexShrink: 0, flexGrow: 0, backgroundColor: showAttachMenu ? colors.bg.elevated : "transparent" }]}
-                      onPress={handleAttachment}
-                      activeOpacity={0.7}
-                      disabled={isVoiceBusy}
-                    >
-                      <Plus size={18} color={colors.fg.default} strokeWidth={2.4} style={{ opacity: 0.9 }} />
-                    </TouchableOpacity>
-
-                    <TouchableOpacity
-                      style={{ padding: 6, alignItems: "center", justifyContent: "center" }}
-                      onPress={() => {
-                        setShowAttachMenu(false);
-                        setActiveSheet(activeSheet === "tune" ? null : "tune");
-                      }}
-                      activeOpacity={0.7}
-                    >
-                      <SlidersHorizontal size={16} color={colors.fg.default} style={{ opacity: 0.9 }} />
-                    </TouchableOpacity>
-
-                    <TouchableOpacity
-                      style={[styles.modelButton, { borderColor: colors.border.secondary, flexShrink: 1, flexGrow: 0, minWidth: 40, maxWidth: 90 }]}
-                      onPress={() => {
-                        setShowAttachMenu(false);
-                        setActiveSheet("configure");
-                      }}
-                      activeOpacity={0.7}
-                      disabled={activeBackend !== "codex" && agents.length === 0 && modelOptions.length === 0}
-                    >
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.modelText, { color: colors.fg.default, fontFamily: fonts.sans.regular }]}
+                  {isChatSkin ? (
+                    <View style={styles.skinExpandedTools}>
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityLabel={t("themeSettings.chatSkinAttach")}
+                        style={styles.skinAttachmentButton}
+                        onPress={handleAttachment}
+                        disabled={isVoiceBusy || submittingPrompt}
                       >
-                        {selectedModelName}
-                      </Text>
-                      <ChevronDown size={13} color={colors.fg.subtle} />
-                    </TouchableOpacity>
+                        <Plus size={23} color={colors.fg.default} strokeWidth={1.8} />
+                      </TouchableOpacity>
+                    </View>
+                  ) : (
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, overflow: "hidden" }}>
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityLabel={t("themeSettings.chatSkinAttach")}
+                        style={[styles.actionButton, styles.attachmentButtonWidth, { borderRadius: 8, overflow: "visible", flexShrink: 0, flexGrow: 0, backgroundColor: showAttachMenu ? colors.bg.elevated : "transparent" }]}
+                        onPress={handleAttachment}
+                        activeOpacity={0.7}
+                        disabled={isVoiceBusy}
+                      >
+                        <Plus size={18} color={colors.fg.default} strokeWidth={2.4} style={{ opacity: 0.9 }} />
+                      </TouchableOpacity>
 
-                  </View>
+                      <TouchableOpacity
+                        style={{ padding: 6, alignItems: "center", justifyContent: "center" }}
+                        onPress={() => {
+                          setShowAttachMenu(false);
+                          setActiveSheet(activeSheet === "tune" ? null : "tune");
+                        }}
+                        activeOpacity={0.7}
+                      >
+                        <SlidersHorizontal size={16} color={colors.fg.default} style={{ opacity: 0.9 }} />
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={[styles.modelButton, { borderColor: colors.border.secondary, flexShrink: 1, flexGrow: 0, minWidth: 40, maxWidth: 90 }]}
+                        onPress={() => {
+                          setShowAttachMenu(false);
+                          setActiveSheet("configure");
+                        }}
+                        activeOpacity={0.7}
+                        disabled={activeBackend !== "codex" && agents.length === 0 && modelOptions.length === 0}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.modelText, { color: colors.fg.default, fontFamily: fonts.sans.regular }]}
+                        >
+                          {selectedModelName}
+                        </Text>
+                        <ChevronDown size={13} color={colors.fg.subtle} />
+                      </TouchableOpacity>
+
+                    </View>
+                  )}
 
                   {/* Right group: mic + send — never pushed out */}
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0, flexGrow: 0 }}>
+                    {isChatSkin && (
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityLabel={t('themeSettings.chatSkinTune')}
+                        style={styles.skinTuneButton}
+                        onPress={() => {
+                          Keyboard.dismiss();
+                          setShowAttachMenu(false);
+                          setAtMentionActive(false);
+                          setPopoverPage("reasoning");
+                          setActiveSheet("popover");
+                        }}
+                      >
+                        <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.fg.default, fontFamily: fonts.sans.medium }}>
+                          {selectedModelName}
+                        </Text>
+                        {!!selectedReasoningLabel && (
+                          <Text numberOfLines={1} style={{ color: colors.fg.muted, fontFamily: fonts.sans.regular }}>
+                            {selectedReasoningLabel}
+                          </Text>
+                        )}
+                        <ChevronDown size={13} color={colors.fg.muted} />
+                      </TouchableOpacity>
+                    )}
+
                     <TouchableOpacity
                       style={styles.actionButton}
                       onPress={() => {
@@ -5218,32 +6234,30 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
                       <Mic size={18} color={colors.fg.default} style={{ opacity: 0.9 }} />
                     </TouchableOpacity>
 
-                  {isActiveSessionStreaming ? (
                     <TouchableOpacity
-                      style={[styles.sendButton, { backgroundColor: "transparent", borderColor: colors.border.main }]}
-                      onPress={handleStop}
-                      disabled={isActiveSessionStopping}
-                      activeOpacity={0.7}
+                      accessibilityRole="button"
+                      accessibilityLabel={t(showsStopAction ? "aiPanel.stopResponse" : "aiPanel.sendMessage")}
+                      accessibilityState={{ busy: submittingPrompt || isActiveSessionStopping }}
+                      hitSlop={4}
+                      style={[
+                        styles.sendButton,
+                        isChatSkin && styles.skinSendButton,
+                        {
+                          backgroundColor: sendBackground,
+                          borderColor: showsStopAction && !isChatSkin ? colors.border.main : "transparent",
+                          opacity: submittingPrompt || isActiveSessionStopping ? 0.65 : 1,
+                        },
+                      ]}
+                      onPress={showsStopAction ? handleStop : sendMessage}
+                      disabled={submittingPrompt || isActiveSessionStopping || (!showsStopAction && !canSendPrompt)}
+                      activeOpacity={0.8}
                     >
-                      <Square size={18} color={'#ef4444'} strokeWidth={2.5} fill={'#ef4444'} />
+                      {showsStopAction
+                        ? isChatSkin
+                          ? <View style={styles.skinStopIcon} />
+                          : <Square size={18} color="#ef4444" strokeWidth={2.5} fill="#ef4444" />
+                        : <SendIcon size={isChatSkin ? 20 : 18} color={canSendPrompt ? "#FFFFFF" : colors.fg.subtle} />}
                     </TouchableOpacity>
-                  ) : (
-                    <TouchableOpacity
-                      style={[styles.sendButton, {
-                        backgroundColor: (inputText.trim() || pendingImage) ? colors.accent.default : colors.bg.base,
-                        borderColor: "transparent",
-                      }]}
-                      onPress={() => {
-                        sendMessage().catch((err) => {
-                          console.error("Send message error:", err);
-                        });
-                      }}
-                      disabled={!inputText.trim() && !pendingImage}
-                      activeOpacity={0.7}
-                    >
-                      <SendIcon size={18} color={(inputText.trim() || pendingImage) ? '#ffffff' : colors.fg.subtle} />
-                    </TouchableOpacity>
-                  )}
                   </View>
                 </View>
               </View>
@@ -5271,6 +6285,9 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
                 <Pressable
                   onPress={() => {
                     isNearBottomRef.current = true;
+                    keepBottomOnResizeRef.current = true;
+                    pendingHistoryOffsetRef.current = null;
+                    clearScheduledScroll();
                     setShowScrollToBottom(false);
                     messagesListRef.current?.scrollToEnd({ animated: true });
                   }}
@@ -5392,9 +6409,10 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
             <AttachmentSheet
               visible={showAttachMenu}
               onClose={() => setShowAttachMenu(false)}
-              onGallery={handleAttachGallery}
-              onCamera={handleAttachCamera}
-              onFile={handleAttachFile}
+              onAfterClose={openQueuedPicker}
+              onGallery={() => queueAttachmentPicker(handleAttachGallery)}
+              onCamera={() => queueAttachmentPicker(handleAttachCamera)}
+              onFile={() => queueAttachmentPicker(handleAttachFile)}
               colors={colors}
               fonts={fonts}
             />
@@ -5402,31 +6420,31 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
             <ConfigureSheet
               visible={activeSheet === "configure"}
               backend={activeBackend}
-              modelOptions={modelOptions}
-              selectedModelId={selectedModel}
-              onSelectModel={(id) => {
-                setSelectedModelByBackend((prev) => ({ ...prev, [activeBackend]: id }));
-              }}
-              onClose={() => setActiveSheet(null)}
+              modelOptions={tuningModels}
+              selectedModelId={effectiveModel}
+              onSelectModel={selectModel}
+              onClose={closeComposerSheet}
               colors={colors}
               fonts={fonts}
             />
 
             <TuneSheet
               visible={activeSheet === "tune"}
-              onClose={() => setActiveSheet(null)}
+              onClose={closeComposerSheet}
               backend={activeBackend}
+              pocket={!!pocketServer}
               agents={agents}
               selectedAgent={selectedAgent}
-              onAgentChange={(id) => setSelectedAgentByBackend((prev) => ({ ...prev, [activeBackend]: id }))}
-              reasoningEffort={codexReasoningEffort}
-              onReasoningChange={setCodexReasoningEffort}
+              onAgentChange={selectAgent}
+              reasoningEffort={selectedReasoning}
+              onReasoningChange={changeReasoning}
               reasoningOptions={reasoningOptions}
               speed={codexSpeed}
               onSpeedChange={setCodexSpeed}
               speedOptions={codexSpeedOptions}
-              permissionMode={codexPermissionMode}
-              onPermissionChange={setCodexPermissionMode}
+              permissionMode={selectedPermission}
+              permissionOptions={permissionOptions}
+              onPermissionChange={selectPermission}
               colors={colors}
               fonts={fonts}
             />
@@ -5434,6 +6452,47 @@ const selectedModelNameFull = modelOptions.find((m) => m.id === selectedModel)?.
           </View>
         )}
       </View>
+      {isActive && !isDrawerOpen && activeSheet === "popover" && (
+        <TurnOptionsPopover
+          initialPage={popoverPage}
+          bottom={composerBottomOffset + 18}
+          onClose={closeComposerSheet}
+          reasoning={{
+            efforts: reasoningOptions.filter(option => option.id !== ""),
+            value: selectedReasoning,
+            defaultEffort,
+            onSelect: changeReasoning,
+            onReset: resetEffort,
+          }}
+          model={{
+            name: selectedModelNameFull,
+            options: tuningModels,
+            value: effectiveModel,
+            onSelect: selectChatSkinModel,
+          }}
+          permission={activeBackend === "codex" ? {
+            options: permissionOptions,
+            value: selectedPermission,
+            onSelect: selectPermission,
+          } : undefined}
+          extraOptions={[
+            ...(!pocketServer && agents.length > 1 ? [{
+              id: "mode",
+              label: t("aiPanel.configureMode"),
+              options: agents.map(agent => ({ id: agent.id, label: agent.name })),
+              value: selectedAgent,
+              onSelect: selectAgent,
+            }] : []),
+            ...(codexSpeedOptions.length > 1 ? [{
+              id: "speed",
+              label: t("aiPanel.configureSpeed"),
+              options: codexSpeedOptions,
+              value: codexSpeed,
+              onSelect: setCodexSpeed,
+            }] : []),
+          ]}
+        />
+      )}
     </Animated.View>
   );
 }
@@ -5494,6 +6553,33 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     padding: 0,
+  },
+
+  skinMenuButton: { width: 42, height: 42 },
+  skinWelcome: { justifyContent: "center", paddingTop: 0, paddingBottom: 24 },
+  skinWelcomeIcon: { width: 58, height: 58, borderRadius: 20, alignItems: "center", justifyContent: "center" },
+  skinUserBubble: { maxWidth: "88%", paddingHorizontal: 15, paddingVertical: 10 },
+  skinAssistantMessage: { marginVertical: 12 },
+  skinComposer: { marginHorizontal: 12, paddingHorizontal: 12, marginBottom: 10 },
+  skinComposerBottomBar: { marginTop: 4 },
+  skinInput: { minHeight: 34, paddingVertical: 5, paddingHorizontal: 8 },
+  skinExpandedTools: { flex: 1, minWidth: 36 },
+  attachmentButtonWidth: { width: 28 },
+  skinAttachmentButton: { width: 28, minHeight: 36, alignSelf: "flex-start", alignItems: "center", justifyContent: "center" },
+  localPromptStatus: { alignItems: "flex-end", maxWidth: "85%", gap: 2 },
+  skinTuneButton: { flexDirection: "row", alignItems: "center", gap: 5, maxWidth: 175, minHeight: 36, paddingHorizontal: 6 },
+  skinSendButton: { width: 34, height: 34, borderRadius: 17, borderWidth: 0 },
+  skinStopIcon: { width: 10, height: 10, borderRadius: 2, backgroundColor: "#FFFFFF" },
+  attachmentStrip: { flexDirection: "row", alignItems: "flex-start", gap: 8, paddingVertical: 5 },
+  attachmentPreview: { alignSelf: "flex-start", maxWidth: 235 },
+  attachmentThumbnail: { width: 88, height: 88, borderRadius: 10 },
+  attachmentFile: {
+    flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 10,
+    paddingVertical: 11, paddingRight: 42, borderRadius: 10,
+  },
+  removeAttachment: {
+    position: "absolute", right: 4, top: 4, width: 28, height: 28,
+    zIndex: 2, elevation: 2, borderRadius: 14, alignItems: "center", justifyContent: "center",
   },
 
   // Logo
@@ -5600,6 +6686,46 @@ const styles = StyleSheet.create({
   // Reasoning
   reasoningContainer: {
     marginVertical: 0,
+  },
+  activityContainer: {
+    marginVertical: 1,
+  },
+  activityRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+    paddingVertical: 4,
+    paddingHorizontal: 2,
+    minHeight: 26,
+  },
+  activityDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 3,
+    marginTop: 7,
+    flexShrink: 0,
+  },
+  activityCopy: {
+    flex: 1,
+    minWidth: 0,
+  },
+  activityTitle: {
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  activityPreview: {
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 1,
+  },
+  activityDetail: {
+    padding: 9,
+    marginLeft: 15,
+    marginTop: 3,
+  },
+  activityDetailText: {
+    fontSize: 11,
+    lineHeight: 16,
   },
   reasoningHeader: {
   },

@@ -2,7 +2,7 @@
 // by the `backend` field in each request. Backends that fail to init are
 // skipped gracefully; the available list is exposed to the app.
 
-import type { AIProvider, AiEvent, AiEventEmitter, ModelSelector, FileAttachment, CodexPromptOptions } from "./interface.js";
+import type { AIProvider, AiEvent, AiEventEmitter, ModelSelector, FileAttachment, CodexPromptOptions, SkillSelection } from "./interface.js";
 
 export type AiBackend = "opencode" | "codex";
 const DEBUG_MODE = process.env.LUNEL_DEBUG === "1" || process.env.LUNEL_DEBUG_AI === "1";
@@ -105,9 +105,28 @@ export class AiManager {
     agent?: string,
     files?: FileAttachment[],
     codexOptions?: CodexPromptOptions,
+    skills?: SkillSelection[],
   ) {
     this.get(backend).setActiveSession?.(sessionId);
-    return this.get(backend).prompt(sessionId, text, model, agent, files, codexOptions);
+    return this.get(backend).prompt(sessionId, text, model, agent, files, codexOptions, skills);
+  }
+
+  codexSkills(sessionId?: string) {
+    const provider = this.get("codex");
+    if (!provider.codexSkills) throw new Error("Codex skill listing is unavailable");
+    return provider.codexSkills(sessionId);
+  }
+
+  codexCommand(sessionId: string, command: string, argument: string) {
+    const provider = this.get("codex");
+    if (!provider.codexCommand) throw new Error("Native Codex commands are unavailable");
+    return provider.codexCommand(sessionId, command, argument);
+  }
+
+  steer(backend: AiBackend, sessionId: string, text: string, files?: FileAttachment[], skills?: SkillSelection[]) {
+    const provider = this.get(backend);
+    if (!provider.steer) throw new Error("This backend does not support sending to an active turn");
+    return provider.steer(sessionId, text, files, skills);
   }
 
   abort(backend: AiBackend, sessionId: string) { return this.get(backend).abort(sessionId); }

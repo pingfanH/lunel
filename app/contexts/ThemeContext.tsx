@@ -4,6 +4,7 @@ import {
   DisplayFamilyId,
   NormalFamilyId,
   FontSelection,
+  gptChatThemes,
   isDarkTheme,
   isValidTheme,
   MonoFamilyId,
@@ -33,12 +34,17 @@ import { useColorScheme } from "react-native";
 
 const THEME_STORAGE_KEY = "@lunel_theme";
 const FONTS_STORAGE_KEY = "@lunel_fonts";
+const CHAT_SKIN_STORAGE_KEY = "@lunel_chat_skin";
+
+export type ChatSkin = "lunel" | "gpt";
 
 interface ThemeContextType {
   // Theme selection
   selectedTheme: ThemeOption;
   themeId: ThemeId;
   setTheme: (theme: ThemeOption) => Promise<void>;
+  chatSkin: ChatSkin;
+  setChatSkin: (skin: ChatSkin) => Promise<void>;
 
   // Theme colors (new layered system)
   colors: ThemeColors;
@@ -66,6 +72,8 @@ const fallbackThemeContext: ThemeContextType = {
   selectedTheme: "system",
   themeId: "light",
   setTheme: async () => {},
+  chatSkin: "lunel",
+  setChatSkin: async () => {},
   colors: themes.light,
   fonts: buildFonts(DEFAULT_FONT_SELECTION),
   radius,
@@ -80,6 +88,7 @@ const fallbackThemeContext: ThemeContextType = {
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const deviceColorScheme = useColorScheme();
+  const [chatSkin, setChatSkinState] = useState<ChatSkin>("lunel");
   const [selectedTheme, setSelectedTheme] = useState<ThemeOption>("system");
   const [fontSelection, setFontSelection] = useState<FontSelection>(DEFAULT_FONT_SELECTION);
   const [isLoading, setIsLoading] = useState(true);
@@ -90,14 +99,16 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   const loadSettings = async () => {
     try {
-      const [savedTheme, savedFonts] = await Promise.all([
+      const [savedTheme, savedFonts, savedSkin] = await Promise.all([
         AsyncStorage.getItem(THEME_STORAGE_KEY),
         AsyncStorage.getItem(FONTS_STORAGE_KEY),
+        AsyncStorage.getItem(CHAT_SKIN_STORAGE_KEY),
       ]);
 
       if (savedTheme && isValidTheme(savedTheme)) {
         setSelectedTheme(savedTheme);
       }
+      if (savedSkin === "gpt") setChatSkinState(savedSkin);
       // No saved theme → stays "system" (the default)
 
       if (savedFonts) {
@@ -132,6 +143,15 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const setChatSkin = async (skin: ChatSkin) => {
+    setChatSkinState(skin);
+    try {
+      await AsyncStorage.setItem(CHAT_SKIN_STORAGE_KEY, skin);
+    } catch (error) {
+      console.error("Failed to save chat skin:", error);
+    }
+  };
+
   const saveFontSelection = async (selection: FontSelection) => {
     try {
       setFontSelection(selection);
@@ -158,7 +178,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     : selectedTheme;
 
   // Get theme colors
-  const colors = useMemo(() => themes[themeId], [themeId]);
+  const colors = chatSkin === "gpt" ? gptChatThemes[themeId] : themes[themeId];
 
   // Build fonts from selection
   const fonts = useMemo(() => buildFonts(fontSelection), [fontSelection]);
@@ -176,6 +196,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         selectedTheme,
         themeId,
         setTheme,
+        chatSkin,
+        setChatSkin,
         colors,
         fonts,
         radius,

@@ -29,13 +29,17 @@ export async function openEditorFile(path: string): Promise<void> {
   }
 
   const pending = new Promise<void>((resolve, reject) => {
+    const deadline = Date.now() + 5000;
     const poll = async () => {
       if (!pendingOpenRequests.has(path)) {
         return;
       }
 
       if (!controller) {
-        setTimeout(poll, 50);
+        if (Date.now() >= deadline) {
+          pendingOpenRequests.delete(path);
+          reject(new Error("The editor could not be opened"));
+        } else setTimeout(poll, 50);
         return;
       }
 
@@ -49,7 +53,7 @@ export async function openEditorFile(path: string): Promise<void> {
       }
     };
 
-    void poll();
+    setTimeout(poll, 0);
   });
 
   pendingOpenRequests.set(path, pending);

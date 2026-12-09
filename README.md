@@ -98,3 +98,20 @@ MIT: See [LICENSE](LICENSE) for details.
    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=lunel-dev/lunel&type=Timeline" />
  </picture>
 </a>
+
+## Codex Pocket on Android
+
+The **Codex Pocket** button connects directly to a running Pocket server. Enter
+its HTTP or HTTPS address and a one-time code from `pocket-pair`. HTTP accepts
+private IPv4 addresses on a trusted LAN or Tailscale network. The app stores the
+device token in Android secure storage. After pairing, Lunel opens its existing
+AI workspace, using the same sidebar, conversation and composer with Pocket.
+
+Build the Android app from `app/` with `npm ci --legacy-peer-deps` and
+`npx expo run:android`. A native build is required because the Expo plugin
+configures Android's cleartext transport policy. Set `EXPO_PUBLIC_POCKET_URL`
+during the build to prefill a server address.
+
+See [Lunel + Codex Pocket deployment and operations](docs/integration-deployment.md)
+for Linux systemd, macOS launchd, Windows/WSL2, LAN and Tailscale access,
+Android pairing, updates, rollback, and backups.

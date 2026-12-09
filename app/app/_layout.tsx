@@ -7,6 +7,7 @@ import { ThemeProvider, useTheme } from "@/contexts/ThemeContext";
 import { PluginProvider } from "@/plugins";
 import "@/plugins/load"; // Load all plugins
 import i18n, { getStoredLanguage } from "@/lib/i18n";
+import { configureAgentNotifications, requestAgentNotificationPermission } from "@/lib/notifications";
 // Sans fonts
 import {
   DMSans_400Regular,
@@ -108,7 +109,7 @@ import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import * as NavigationBar from "expo-navigation-bar";
 import * as SplashScreen from "expo-splash-screen";
 import { StatusBar } from "expo-status-bar";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Platform } from "react-native";
 import PolyfillCrypto from "react-native-webview-crypto";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
@@ -127,7 +128,7 @@ function asUuidOrZero(value: string | null | undefined): string {
 }
 
 function RootLayoutContent() {
-  const { colors, isDark } = useTheme();
+  const { colors, isDark, chatSkin } = useTheme();
   const { settings } = useAppSettings();
   const pathname = usePathname();
   const isWorkspace = pathname.startsWith("/workspace");
@@ -143,6 +144,7 @@ function RootLayoutContent() {
       ? colors.bg.raised
       : colors.bg.base;
   const statusBarStyle = isLunelConnect || isDark ? "light" : "dark";
+  const notificationPermissionRequestedRef = useRef(false);
   const [isReady, setIsReady] = useState(false);
   const [i18nReady, setI18nReady] = useState(false);
   const [fontsLoaded] = useFonts({
@@ -235,13 +237,13 @@ function RootLayoutContent() {
 
     if (isWorkspace) {
       NavigationBar.setBackgroundColorAsync("transparent");
-      NavigationBar.setButtonStyleAsync("light");
+      NavigationBar.setButtonStyleAsync(chatSkin === "gpt" && !isDark ? "dark" : "light");
       return;
     }
 
     NavigationBar.setBackgroundColorAsync(statusBarBg);
     NavigationBar.setButtonStyleAsync(statusBarStyle === "light" ? "light" : "dark");
-  }, [isWorkspace, statusBarBg, statusBarStyle]);
+  }, [isWorkspace, statusBarBg, statusBarStyle, chatSkin, isDark]);
 
   useEffect(() => {
     if (!settings.keepAwakeEnabled) {
@@ -261,6 +263,15 @@ function RootLayoutContent() {
       });
     };
   }, [settings.keepAwakeEnabled]);
+
+  useEffect(() => {
+    if (Platform.OS !== "android" || !settings.agentNotificationsEnabled) return;
+    if (notificationPermissionRequestedRef.current) return;
+    notificationPermissionRequestedRef.current = true;
+    void requestAgentNotificationPermission().catch(() => {
+      // The settings toggle can retry after the user changes permissions.
+    });
+  }, [settings.agentNotificationsEnabled]);
 
   if (!isReady || !fontsLoaded || !i18nReady) {
     return null;
@@ -324,6 +335,12 @@ function RootLayoutContent() {
 }
 
 function RootLayout() {
+  useEffect(() => {
+    void configureAgentNotifications().catch(() => {
+      // Notification permission is requested once settings are loaded.
+    });
+  }, []);
+
   return (
     <>
       <PolyfillCrypto />

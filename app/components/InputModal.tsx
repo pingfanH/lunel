@@ -18,7 +18,8 @@ import ReAnimated, { useAnimatedStyle, useSharedValue, withTiming } from "react-
 type InputModalProps = {
   visible: boolean;
   onCancel: () => void;
-  onAccept: (value: string) => void;
+  onAccept: (value: string, address?: string) => void;
+  serverAddress?: { initialValue: string; placeholder: string };
   title: string;
   type?: "text" | "number";
   description?: string;
@@ -39,9 +40,11 @@ export default function InputModal({
   acceptLabel,
   cancelLabel,
   initialValue = "",
+  serverAddress,
 }: InputModalProps) {
   const { fonts, colors, spacing, radius } = useTheme();
   const [value, setValue] = useState(initialValue);
+  const [address, setAddress] = useState(serverAddress?.initialValue ?? "");
   const [modalVisible, setModalVisible] = useState(false);
   const inputRef = useRef<TextInput>(null);
   const opacity = useSharedValue(0);
@@ -50,6 +53,7 @@ export default function InputModal({
   useEffect(() => {
     if (visible) {
       setValue(initialValue);
+      setAddress(serverAddress?.initialValue ?? "");
       setModalVisible(true);
       opacity.value = withTiming(1, { duration: 180 });
       scale.value = withTiming(1, { duration: 180 });
@@ -59,7 +63,7 @@ export default function InputModal({
       scale.value = withTiming(0.95, { duration: 150 });
       setTimeout(() => setModalVisible(false), 160);
     }
-  }, [visible, initialValue]);
+  }, [visible, initialValue, serverAddress?.initialValue]);
 
   const backdropStyle = useAnimatedStyle(() => ({ opacity: opacity.value }));
   const dialogStyle = useAnimatedStyle(() => ({
@@ -69,13 +73,29 @@ export default function InputModal({
 
   const handleAccept = () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    onAccept(value);
+    if (!serverAddress || (address.trim() && value.trim())) onAccept(value, address);
   };
 
   const handleCancel = () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     onCancel();
   };
+
+  const inputStyle = [
+    styles.input,
+    {
+      backgroundColor: colors.bg.raised,
+      borderRadius: Platform.OS === "ios" ? 12 : radius.lg,
+      color: colors.fg.default,
+      fontFamily: fonts.sans.regular,
+      paddingHorizontal: spacing[4],
+      paddingVertical: Platform.OS === "ios" ? spacing[3] : spacing[3] + 2,
+      marginTop: spacing[4],
+      fontSize: typography.body,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border.secondary,
+    },
+  ];
 
   if (!modalVisible) return null;
 
@@ -111,6 +131,19 @@ export default function InputModal({
                     </Text>
                   ) : null}
 
+                  {serverAddress ? (
+                    <TextInput
+                      value={address}
+                      onChangeText={setAddress}
+                      placeholder={serverAddress.placeholder}
+                      placeholderTextColor={colors.fg.muted}
+                      accessibilityLabel={serverAddress.placeholder}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      keyboardType="url"
+                      style={inputStyle}
+                    />
+                  ) : null}
                   <TextInput
                     ref={inputRef}
                     value={value}
@@ -122,21 +155,7 @@ export default function InputModal({
                     onSubmitEditing={handleAccept}
                     returnKeyType="done"
                     keyboardType={type === "number" ? "number-pad" : "default"}
-                    style={[
-                      styles.input,
-                      {
-                        backgroundColor: colors.bg.raised,
-                        borderRadius: Platform.OS === "ios" ? 12 : radius.lg,
-                        color: colors.fg.default,
-                        fontFamily: fonts.sans.regular,
-                        paddingHorizontal: spacing[4],
-                        paddingVertical: Platform.OS === "ios" ? spacing[3] : spacing[3] + 2,
-                        marginTop: spacing[4],
-                        fontSize: typography.body,
-                        borderWidth: StyleSheet.hairlineWidth,
-                        borderColor: colors.border.secondary,
-                      },
-                    ]}
+                    style={inputStyle}
                   />
                 </View>
 

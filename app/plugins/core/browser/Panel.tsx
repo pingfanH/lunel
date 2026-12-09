@@ -5,6 +5,10 @@ import { useConnection } from "@/contexts/ConnectionContext";
 import { useSessionRegistryActions } from "@/contexts/SessionRegistry";
 import { useTheme } from "@/contexts/ThemeContext";
 import { typography } from "@/constants/themes";
+import { resolveBrowserAddress, setBrowserProxy } from "@/lib/browserProxy";
+import { usePlugins } from "../../context";
+import { getToolRecords, saveToolRecords } from "../../conversationTools";
+import { randomUUID } from "expo-crypto";
 import { logger } from "@/lib/logger";
 import { X, ArrowLeft, ArrowRight, RotateCw, Search, Maximize2, Minimize2, SquareMousePointer } from "lucide-react-native";
 import * as Haptics from "expo-haptics";
@@ -173,17 +177,70 @@ const DEVSOLE_STUBS: Record<
   },
 };
 
-export default function BrowserPanel({ bottomBarHeight }: PluginPanelProps) {
+export default function BrowserPanel({ bottomBarHeight, isActive, conversationScope }: PluginPanelProps) {
   const { t } = useTranslation();
   const { colors, radius, fonts, isDark } = useTheme();
-  const { discoveredProxyPorts, trackedProxyPorts, refreshProxyState, trackProxyPort, untrackProxyPort } = useConnection();
+  const { status, isReconnecting, startBrowserProxy, discoveredProxyPorts, trackedProxyPorts, refreshProxyState, trackProxyPort, untrackProxyPort } = useConnection();
+  const { browserLink, consumeBrowserLink, toolRecordRequest, setToolRecordRequest } = usePlugins();
   const { register, unregister } = useSessionRegistryActions();
   const { height: windowHeight } = useWindowDimensions();
 
-  const [tabs, setTabs] = useState<Tab[]>([]);
+  const [saved] = useState(() => conversationScope ? getToolRecords(conversationScope.key)?.browser : undefined);
+  const [tabs, setTabs] = useState<Tab[]>(() => (saved?.tabs ?? [])
+    .filter(tab => /^https?:\/\//i.test(tab.url))
+    .map(tab => ({ ...tab, ready: true })));
+  const initialTab = tabs.find(tab => tab.id === saved?.activeId) ?? tabs[0];
+  const [browserNetwork, setBrowserNetwork] = useState<"connecting" | "ready" | "error">("connecting");
+  const [proxyAttempt, setProxyAttempt] = useState(0);
+  const remoteBrowser = Platform.OS === "android";
+  const browserConnected = status === "connected" && !isReconnecting;
+  const needsProxy = remoteBrowser && isActive && browserConnected && tabs.length > 0;
+  const lastBrowserLink = useRef(0);
 
-  const [activeTabId, setActiveTabId] = useState<string>("");
-  const [urlInput, setUrlInput] = useState("");
+  useEffect(() => {
+    if (!needsProxy) {
+      setBrowserNetwork("connecting");
+      return;
+    }
+
+    let current = true;
+    let close: (() => void) | undefined;
+    let applyingOverride = false;
+    setBrowserNetwork("connecting");
+    void (async () => {
+      try {
+        const proxy = await startBrowserProxy();
+        if (!current) return proxy.close();
+        close = proxy.close;
+        applyingOverride = true;
+        await setBrowserProxy(proxy.port);
+        if (current) setBrowserNetwork("ready");
+      } catch (error) {
+        close?.();
+        if (current) {
+          logger.warn("browser", "desktop browser network unavailable", { error: String(error) });
+          setBrowserNetwork("error");
+        }
+      }
+    })();
+
+    return () => {
+      current = false;
+      close?.();
+      if (applyingOverride) void setBrowserProxy(0).catch(() => {});
+    };
+  }, [needsProxy, proxyAttempt, startBrowserProxy]);
+
+
+  const [activeTabId, setActiveTabId] = useState(initialTab?.id ?? "");
+  const [urlInput, setUrlInput] = useState(initialTab?.url ?? "");
+  useEffect(() => {
+    if (!conversationScope) return;
+    saveToolRecords(conversationScope, { browser: {
+      tabs: tabs.filter(tab => /^https?:\/\//i.test(tab.url)).map(({ id, title, url }) => ({ id, title, url })),
+      activeId: activeTabId,
+    } });
+  }, [activeTabId, conversationScope, tabs]);
   const [devsoleStateByTab, setDevsoleStateByTab] = useState<Record<string, DevsoleTabState>>({});
   const [browserViewportHeight, setBrowserViewportHeight] = useState(0);
   const [consoleEntriesByTab, setConsoleEntriesByTab] = useState<Record<string, DevsoleConsoleEntry[]>>({});
@@ -1684,20 +1741,20 @@ export default function BrowserPanel({ bottomBarHeight }: PluginPanelProps) {
     `);
   };
 
-  const createNewTab = useCallback(() => {
+  const createNewTab = useCallback((url = "https://www.google.com") => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
 
-    const newId = Date.now().toString();
+    const newId = randomUUID();
     const newTab: Tab = {
       id: newId,
-      url: "https://www.google.com",
+      url,
       title: t('browser.newTab'),
       loading: false,
       ready: false,
     };
     setTabs((current) => [...current, newTab]);
     setActiveTabId(newId);
-    setUrlInput("https://www.google.com");
+    setUrlInput(url);
     setConsoleEntriesByTab((current) => ({ ...current, [newId]: [] }));
     setNetworkEntriesByTab((current) => ({ ...current, [newId]: [] }));
     setElementsSnapshotByTab((current) => ({ ...current, [newId]: null }));
@@ -1722,6 +1779,14 @@ export default function BrowserPanel({ bottomBarHeight }: PluginPanelProps) {
       );
     });
   }, []);
+
+  useEffect(() => {
+    if (!isActive || !browserLink || browserLink.scope !== (conversationScope?.key ?? null)
+      || lastBrowserLink.current === browserLink.id) return;
+    lastBrowserLink.current = browserLink.id;
+    createNewTab(browserLink.url);
+    consumeBrowserLink(browserLink.id);
+  }, [browserLink, consumeBrowserLink, conversationScope?.key, createNewTab, isActive]);
 
   const closeTab = useCallback((tabId: string) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
@@ -1796,16 +1861,9 @@ export default function BrowserPanel({ bottomBarHeight }: PluginPanelProps) {
   }, [activeTabId, tabs]);
 
   const handleUrlSubmit = () => {
-    let url = urlInput.trim();
-    if (!url) return;
-
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-      if (url.includes(".") && !url.includes(" ")) {
-        url = "https://" + url;
-      } else {
-        url = `https://www.google.com/search?q=${encodeURIComponent(url)}`;
-      }
-    }
+    const input = urlInput.trim();
+    if (!input) return;
+    const url = resolveBrowserAddress(input);
 
     logger.info("browser", "submitting browser url", {
       tabId: activeTabId,
@@ -2039,6 +2097,12 @@ export default function BrowserPanel({ bottomBarHeight }: PluginPanelProps) {
     [tabs]
   );
 
+  useEffect(() => {
+    if (!isActive || toolRecordRequest?.tool !== "browser" || toolRecordRequest.scope.key !== conversationScope?.key) return;
+    if (tabs.some(tab => tab.id === toolRecordRequest.id)) handleTabPress(toolRecordRequest.id);
+    setToolRecordRequest(null);
+  }, [conversationScope?.key, handleTabPress, isActive, setToolRecordRequest, tabs, toolRecordRequest]);
+
   const reconnectRefreshBrowserTab = useCallback(async (tabId: string) => {
     setTabs((prev) => prev.map((tab) => (tab.id === tabId ? { ...tab, loading: false } : tab)));
     setProxyMutationPending(false);
@@ -2084,6 +2148,7 @@ export default function BrowserPanel({ bottomBarHeight }: PluginPanelProps) {
       {/* Header */}
       <Header
         title={activeTab?.title || t('nav.browser')}
+        titleMenuTabs={{ items: tabs, activeId: activeTabId, onPress: handleTabPress, onClose: closeTab }}
         colors={colors}
         showBottomBorder={false}
 
@@ -2274,7 +2339,19 @@ export default function BrowserPanel({ bottomBarHeight }: PluginPanelProps) {
         )}
 
         {/* WebView Container */}
-        {tabs.length === 0 ? (
+        {remoteBrowser && tabs.length > 0 && (!needsProxy || browserNetwork !== "ready") ? (
+          <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 24, gap: 12 }}>
+            {needsProxy && browserNetwork === "connecting" && <Loading />}
+            <Text style={{ color: colors.fg.muted, textAlign: "center" }}>
+              {t(!browserConnected || browserNetwork === "error" ? "browser.remoteUnavailable" : "browser.remoteConnecting")}
+            </Text>
+            {needsProxy && browserNetwork === "error" && (
+              <TouchableOpacity onPress={() => setProxyAttempt(attempt => attempt + 1)}>
+                <Text style={{ color: colors.fg.default }}>{t("browser.remoteRetry")}</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        ) : tabs.length === 0 ? (
           <View
             style={{
               flex: 1,
@@ -2290,7 +2367,7 @@ export default function BrowserPanel({ bottomBarHeight }: PluginPanelProps) {
               </Text>
             </View>
             <TouchableOpacity
-              onPress={createNewTab}
+              onPress={() => createNewTab()}
               style={{
                 alignItems: "center",
                 backgroundColor: colors.bg.raised,
@@ -2336,7 +2413,7 @@ export default function BrowserPanel({ bottomBarHeight }: PluginPanelProps) {
                   originWhitelist={["*"]}
                   setSupportMultipleWindows={false}
                   hideKeyboardAccessoryView={true}
-                  onShouldStartLoadWithRequest={() => true}
+                  onShouldStartLoadWithRequest={({ url }) => /^https?:\/\//i.test(url) || url === "about:blank"}
                   onNavigationStateChange={(navState) => {
                     handlePageChange(tab.id, navState.url);
                     if (tab.id === activeTabId && !isFocused) {

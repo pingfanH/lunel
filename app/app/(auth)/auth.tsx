@@ -2,10 +2,12 @@ import { useTheme } from "@/contexts/ThemeContext";
 import { useTranslation } from "react-i18next";
 import { PairedSession, useConnection } from "@/contexts/ConnectionContext";
 import { logger } from "@/lib/logger";
+import { PocketError } from "@/lib/pocket-api";
 import InfoSheet from "@/components/InfoSheet";
+import InputModal from "@/components/InputModal";
 import * as Haptics from "expo-haptics";
 import { useFocusEffect, useRouter } from "expo-router";
-import { ChevronRight, History, Loader2, ScanLine, X } from "lucide-react-native";
+import { ChevronRight, History, Loader2, MessageSquare, ScanLine, X } from "lucide-react-native";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, BackHandler, Dimensions, Image, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TouchableOpacity, TouchableWithoutFeedback, View, useWindowDimensions } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -287,15 +289,21 @@ export default function Auth() {
   const insets = useSafeAreaInsets();
   const ctaRadius = 16;
   const router = useRouter();
-  const { getPairedSessions, removePairedSession, resumeSession, revokePairedSession, status, capabilities, disconnect } = useConnection();
+  const {
+    claimStartupPocketSession, getPairedSessions, removePairedSession, resumeSession,
+    revokePairedSession, status, capabilities, disconnect, connectPocket,
+  } = useConnection();
   const { width } = useWindowDimensions();
   const isTablet = width >= TABLET_BREAKPOINT;
   const [pairedSessions, setPairedSessions] = useState<PairedSession[]>([]);
   const [isContinuing, setIsContinuing] = useState(false);
   const [connectingHostname, setConnectingHostname] = useState<string | null>(null);
   const [showPastSessionsSheet, setShowPastSessionsSheet] = useState(false);
+  const [showPocketPairing, setShowPocketPairing] = useState(false);
+  const [pocketAddress, setPocketAddress] = useState(process.env.EXPO_PUBLIC_POCKET_URL ?? "");
   const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResponse | null>(null);
-  const cancelledContinueRef = useRef(false);
+  const [autoResumeFailed, setAutoResumeFailed] = useState(false);
+  const continueAttempt = useRef<symbol | null>(null);
   const connectingSpinner = useSharedValue(0);
   const connectingSpinnerStyle = useAnimatedStyle(() => ({
     transform: [{ rotate: `${connectingSpinner.value}deg` }],
@@ -328,26 +336,6 @@ export default function Auth() {
       });
       return () => sub.remove();
     }, [])
-  );
-
-  useFocusEffect(
-    useCallback(() => {
-      let cancelled = false;
-      void (async () => {
-        const paired = await getPairedSessions();
-        logger.info("auth", "loaded past sessions for auth screen", {
-          count: paired.length,
-          hosts: paired.map((session) => session.hostname),
-          roots: paired.map((session) => session.root),
-        });
-        if (!cancelled) {
-          setPairedSessions(paired);
-        }
-      })();
-      return () => {
-        cancelled = true;
-      };
-    }, [getPairedSessions])
   );
 
   const openExternalUrl = useCallback(async (url: string) => {
@@ -402,43 +390,92 @@ export default function Auth() {
     }
   }, [status, capabilities, router]);
 
-  const handlePairedSession = useCallback(async (session: PairedSession) => {
-    if (isContinuing) return;
-    cancelledContinueRef.current = false;
+  const beginConnection = useCallback((hostname: string) => {
+    if (continueAttempt.current !== null) return null;
+    const attempt = Symbol();
+    continueAttempt.current = attempt;
+    setAutoResumeFailed(false);
     setIsContinuing(true);
-    setConnectingHostname(session.hostname);
-    try {
-      await resumeSession(session);
-    } catch (error) {
-      if (cancelledContinueRef.current) return;
-      const message = error instanceof Error ? error.message : String(error);
-      const isExpiredSession = /invalid stored session|failed \(404\)|expired|revoked|password revoked|connection closed during setup|session unavailable/i.test(message);
-      logger.error("auth", "resume paired session failed", {
-        error: message,
-        hostname: session.hostname,
-        root: session.root,
-        isExpiredSession,
-      });
-      if (isExpiredSession) {
-        await removePairedSession(session.sessionPassword);
-        setPairedSessions((current) => current.filter((entry) => entry.sessionPassword !== session.sessionPassword));
-        Alert.alert(t('auth.sessionUnavailableTitle'), t('auth.sessionUnavailableDesc'));
-      } else {
-        Alert.alert(t('auth.unableConnectTitle'), t('auth.unableConnectDesc'));
-      }
-    } finally {
-      setIsContinuing(false);
-      setConnectingHostname(null);
-    }
-  }, [isContinuing, removePairedSession, resumeSession]);
+    setConnectingHostname(hostname);
+    return attempt;
+  }, []);
 
-  const handleCancelContinue = useCallback(() => {
-    if (!isContinuing) return;
-    cancelledContinueRef.current = true;
+  const finishConnection = useCallback((attempt: symbol) => {
+    if (continueAttempt.current !== attempt) return;
+    continueAttempt.current = null;
     setIsContinuing(false);
     setConnectingHostname(null);
+  }, []);
+
+  const handlePairedSession = useCallback(async (session: PairedSession, automatic = false) => {
+    const attempt = beginConnection(session.hostname);
+    if (!attempt) return;
+    try {
+      await resumeSession(session, automatic);
+    } catch (error) {
+      if (continueAttempt.current !== attempt) return;
+      const message = error instanceof Error ? error.message : String(error);
+      const expired = session.pocketOrigin
+        ? error instanceof PocketError && error.status === 401
+        : /invalid stored session|failed \(404\)|expired|revoked|password revoked|connection closed during setup|session unavailable/i.test(message);
+      logger.warn("auth", "resume paired session failed", { automatic, expired, hostname: session.hostname });
+      if (expired) {
+        try {
+          await removePairedSession(session.sessionPassword);
+          setPairedSessions(current => current.filter(entry => entry.sessionPassword !== session.sessionPassword));
+        } catch {
+          // Keep an unreadable history entry available for manual removal.
+        }
+        if (continueAttempt.current === attempt) {
+          Alert.alert(t("auth.sessionUnavailableTitle"), t("auth.sessionUnavailableDesc"));
+        }
+      } else if (automatic) {
+        setAutoResumeFailed(true);
+      } else {
+        Alert.alert(t("auth.unableConnectTitle"), t("auth.unableConnectDesc"));
+      }
+    } finally {
+      finishConnection(attempt);
+    }
+  }, [beginConnection, finishConnection, removePairedSession, resumeSession, t]);
+
+  useFocusEffect(
+    useCallback(() => {
+      let cancelled = false;
+      void (async () => {
+        const paired = await getPairedSessions();
+        if (cancelled) return;
+        setPairedSessions(paired);
+        const lastPocket = claimStartupPocketSession(paired[0]);
+        if (lastPocket) void handlePairedSession(lastPocket, true);
+      })();
+      return () => { cancelled = true; };
+    }, [claimStartupPocketSession, getPairedSessions, handlePairedSession]),
+  );
+
+  const handlePocketPairing = async (code: string, address?: string) => {
+    if (!address?.trim() || !code.trim()) return;
+    const attempt = beginConnection(address);
+    if (!attempt) return;
+    setPocketAddress(address.trim());
+    setShowPocketPairing(false);
+    try {
+      await connectPocket(address, code);
+    } catch (error) {
+      if (continueAttempt.current === attempt) {
+        Alert.alert(t("auth.unableConnectTitle"), error instanceof Error ? error.message : t("auth.unableConnectDesc"));
+      }
+    } finally {
+      finishConnection(attempt);
+    }
+  };
+
+  const handleCancelContinue = useCallback(() => {
+    const attempt = continueAttempt.current;
+    if (!attempt) return;
+    finishConnection(attempt);
     disconnect();
-  }, [disconnect, isContinuing]);
+  }, [disconnect, finishConnection]);
 
   const handleDeleteSession = useCallback(async (session: PairedSession) => {
     try {
@@ -578,6 +615,21 @@ export default function Auth() {
                 {t('auth.pastSessions')}
               </Text>
             </TouchableOpacity>
+            {Platform.OS === "android" && <TouchableOpacity
+              onPress={() => setShowPocketPairing(true)}
+              activeOpacity={0.75}
+              style={[styles.pastSessionsButton, { backgroundColor: colors.bg.raised, borderRadius: ctaRadius }]}
+            >
+              <MessageSquare size={21} color={colors.fg.default} strokeWidth={2} />
+              <Text style={[styles.pastSessionsButtonText, { color: colors.fg.default, fontFamily: fonts.sans.medium }]}>
+                Codex Pocket
+              </Text>
+            </TouchableOpacity>}
+            {autoResumeFailed && (
+              <Text accessibilityLiveRegion="polite" style={[styles.autoResumeMessage, { color: colors.fg.muted, fontFamily: fonts.sans.regular }]}>
+                {t("auth.pocketAutoResumeFailed")}
+              </Text>
+            )}
           </View>
         </View>
 
@@ -601,6 +653,17 @@ export default function Auth() {
         onOpen={handleSessionPress}
         onDelete={handleSessionLongPress}
         onClose={() => setShowPastSessionsSheet(false)}
+      />
+      <InputModal
+        visible={showPocketPairing}
+        title="Codex Pocket"
+        description={t('auth.pocketPairingHint', { defaultValue: 'Run pocket-pair on your computer to get a pairing code.' })}
+        serverAddress={{ initialValue: pocketAddress, placeholder: t('auth.pocketAddress', { defaultValue: 'HTTP or HTTPS address' }) }}
+        placeholder={t('lunelConnect.enterCodePlaceholder')}
+        acceptLabel={t('common.connect')}
+        cancelLabel={t('common.cancel')}
+        onCancel={() => setShowPocketPairing(false)}
+        onAccept={handlePocketPairing}
       />
       {isContinuing && connectingHostname && (
         <View style={styles.loadingOverlay}>
@@ -700,6 +763,7 @@ const styles = StyleSheet.create({
     alignSelf: "stretch",
     paddingHorizontal: 16,
   },
+  autoResumeMessage: { textAlign: "center", fontSize: 13, paddingHorizontal: 12 },
   appIconWrapper: {
     marginBottom: 8,
     overflow: "hidden",

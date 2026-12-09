@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { WebSocket } from "ws";
+import { createProxy } from "proxy";
 import qrcode from "qrcode-terminal";
 import shell from "shelljs";
 import { createAiManager } from "./ai/index.js";
@@ -2513,6 +2514,27 @@ function startPortSync(): void {
   }, PORT_SYNC_INTERVAL_MS);
 }
 
+let browserPort: Promise<number> | undefined;
+
+async function getBrowserProxyPort() {
+  browserPort ??= new Promise<number>((resolve, reject) => {
+    const proxy = createProxy();
+    proxy.once("error", reject);
+    proxy.on("connection", socket => socket.setTimeout(120_000, () => socket.destroy()));
+    proxy.listen(0, "127.0.0.1", () => {
+      proxy.unref();
+      proxy.removeListener("error", reject);
+      const address = proxy.address();
+      if (address && typeof address !== "string") resolve(address.port);
+      else reject(new Error("Browser proxy unavailable"));
+    });
+  }).catch(error => {
+    browserPort = undefined;
+    throw error;
+  });
+  return { port: await browserPort };
+}
+
 async function handleProxyConnect(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   const tunnelId = payload.tunnelId as string;
   const port = payload.port as number;
@@ -3071,6 +3093,12 @@ async function processMessage(message: Message): Promise<Response> {
           case "backends":
             result = { backends: aiManager.availableBackends() };
             break;
+          case "codexSkills":
+            result = await aiManager.codexSkills(payload.sessionId as string | undefined);
+            break;
+          case "codexCommand":
+            result = await aiManager.codexCommand(String(payload.sessionId ?? ""), String(payload.command ?? ""), String(payload.argument ?? ""));
+            break;
           case "prompt":
             result = await aiManager.prompt(
               backend,
@@ -3080,6 +3108,16 @@ async function processMessage(message: Message): Promise<Response> {
               payload.agent as string | undefined,
               payload.files as Array<{ type: "file"; mime: string; filename?: string; url: string }> | undefined,
               payload.codexOptions as { reasoningEffort?: string; speed?: string; permissionMode?: "default" | "full-access" } | undefined,
+              payload.skills as Array<{ name: string; path: string }> | undefined,
+            );
+            break;
+          case "steer":
+            result = await aiManager.steer(
+              backend,
+              payload.sessionId as string,
+              payload.text as string,
+              payload.files as Array<{ type: "file"; mime: string; filename?: string; url: string }> | undefined,
+              payload.skills as Array<{ name: string; path: string }> | undefined,
             );
             break;
           case "createSession":  result = await aiManager.createSession(backend, payload.title as string | undefined); break;
@@ -3127,6 +3165,9 @@ async function processMessage(message: Message): Promise<Response> {
 
       case "proxy":
         switch (action) {
+          case "browserPort":
+            result = await getBrowserProxyPort();
+            break;
           case "connect":
             result = await handleProxyConnect(payload);
             break;

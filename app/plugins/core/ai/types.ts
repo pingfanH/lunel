@@ -11,6 +11,8 @@ export interface AIEvent {
 export interface AISession {
   id: string;
   title: string;
+  model?: string;
+  reasoningEffort?: string;
   time: { created: number; updated: number };
   backend?: AiBackend;
 }
@@ -21,10 +23,27 @@ export interface ModelRef {
 }
 
 export interface CodexPromptOptions {
+  mode?: "plan" | "default";
   reasoningEffort?: string;
   speed?: string;
-  permissionMode?: "default" | "full-access";
+  permissionMode?: "default" | "read-only" | "workspace-write" | "full-access";
 }
+
+export interface CodexSkill {
+  name: string;
+  path: string;
+  label: string;
+  description: string;
+}
+
+export interface CodexGoal {
+  objective: string;
+  status: string;
+  tokensUsed: number;
+  tokenBudget: number | null;
+}
+
+export type CodexCommand = "goal" | "compact" | "review" | "fork";
 
 export interface AIFileAttachment {
   type: "file";
@@ -73,16 +92,18 @@ export interface AIProvider {
 }
 
 export interface AIPart {
-  type: "text" | "tool" | "tool-call" | "tool-result" | "file-change" | "reasoning" | "plan" | "step-start" | "step-finish" | "file";
+  type: "text" | "tool" | "tool-call" | "tool-result" | "file-change" | "reasoning" | "plan" | "activity" | "step-start" | "step-finish" | "file";
   text?: string;
   name?: string;
   toolName?: string;
   mime?: string;
   filename?: string;
   url?: string;
+  headers?: Record<string, string>;
   input?: unknown;
   output?: unknown;
   state?: "pending" | "running" | "completed" | "error";
+  activityKind?: string;
   title?: string;
   time?: { start?: number; end?: number };
   tokens?: {

@@ -34,6 +34,11 @@ export interface MessageInfo {
   time: unknown;
 }
 
+export interface SkillSelection {
+  name: string;
+  path: string;
+}
+
 export interface SessionInfo {
   [key: string]: unknown;
 }
@@ -79,7 +84,7 @@ export interface AIProvider {
   getMessages(sessionId: string): Promise<{ messages: MessageInfo[] }>;
   statuses?(): Promise<{ statuses: Record<string, unknown> }>;
 
-  // Interaction — prompt is fire-and-forget; results come via emitter
+  // Interaction — turn progress and results come via emitter
   prompt(
     sessionId: string,
     text: string,
@@ -87,7 +92,9 @@ export interface AIProvider {
     agent?: string,
     files?: FileAttachment[],
     codexOptions?: CodexPromptOptions,
+    skills?: SkillSelection[],
   ): Promise<{ ack: true }>;
+  steer?(sessionId: string, text: string, files?: FileAttachment[], skills?: SkillSelection[]): Promise<{ ack: true }>;
   abort(sessionId: string): Promise<Record<string, never>>;
 
   // Metadata
@@ -96,6 +103,10 @@ export interface AIProvider {
 
   // Auth
   setAuth(providerId: string, key: string): Promise<Record<string, never>>;
+
+  // Native Codex features
+  codexSkills?(sessionId?: string): Promise<Record<string, unknown>>;
+  codexCommand?(sessionId: string, command: string, argument: string): Promise<Record<string, unknown>>;
 
   // Session operations
   command(sessionId: string, command: string, args: string): Promise<{ result: unknown }>;

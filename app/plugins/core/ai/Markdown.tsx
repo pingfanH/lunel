@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { chatLinkTarget } from "@/components/ChatLinkMenu";
 import { useTheme } from "@/contexts/ThemeContext";
 import { useEditorConfig } from "@/contexts/EditorContext";
-import RNMarkdown from "react-native-markdown-display";
+import { usePlugins } from "@/plugins/context";
+import RNMarkdown, { MarkdownIt } from "react-native-markdown-display";
 import {
   Text,
   View,
@@ -15,6 +17,35 @@ import { Copy, Check } from "lucide-react-native";
 const AI_READING_LINE_HEIGHT = 1.45;
 const AI_READING_LETTER_SPACING = 0.12;
 const BOX_RADIUS = 8;
+const markdownParser = MarkdownIt({ typographer: true, linkify: true });
+markdownParser.linkify.set({ fuzzyLink: false, fuzzyEmail: false, fuzzyIP: false });
+const validateLink = markdownParser.validateLink.bind(markdownParser);
+markdownParser.validateLink = (url: string) =>
+  /^file:\/\//i.test(url) ? !!chatLinkTarget(url).file : validateLink(url);
+
+export function PlainTextLinks({ text }: { text: string }) {
+  const { showChatLink } = usePlugins();
+  const matches: { index: number; lastIndex: number; url: string }[] = markdownParser.linkify.match(text) ?? [];
+  const parts: React.ReactNode[] = [];
+  let offset = 0;
+  for (const match of matches) {
+    const target = chatLinkTarget(match.url);
+    if (!target.web && !target.file) continue;
+    const raw = text.slice(match.index, match.lastIndex);
+    const label = raw.split(/[，。；！？（）【】]/, 1)[0];
+    if (!label) continue;
+    parts.push(text.slice(offset, match.index));
+    parts.push(
+      <Text key={match.index} accessibilityRole="link" style={styles.plainLink} onPress={() => showChatLink(label)}>
+        {label}
+      </Text>,
+    );
+    offset = match.index + label.length;
+  }
+  parts.push(text.slice(offset));
+  return <>{parts}</>;
+}
+
 
 function CopyButton({
   copied,
@@ -45,6 +76,7 @@ function CopyButton({
 export default function Markdown({ children, compact = false }: { children: string; compact?: boolean }) {
   const { colors, radius, fonts } = useTheme();
   const { config } = useEditorConfig();
+  const { showChatLink } = usePlugins();
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bodyFontSize = compact ? 13 : config.aiFontSize;
@@ -370,13 +402,25 @@ export default function Markdown({ children, compact = false }: { children: stri
   if (!children || children.trim() === "") return null;
 
   return (
-    <RNMarkdown style={markdownStyles} rules={rules} mergeStyle>
+    <RNMarkdown
+      style={markdownStyles}
+      rules={rules}
+      markdownit={markdownParser}
+      mergeStyle
+      onLinkPress={url => {
+        const target = chatLinkTarget(url);
+        if (!target.web && !target.file) return false;
+        showChatLink(url);
+        return false;
+      }}
+    >
       {children}
     </RNMarkdown>
   );
 }
 
 const styles = StyleSheet.create({
+  plainLink: { textDecorationLine: "underline" },
   copyButton: {
     width: 24,
     height: 24,

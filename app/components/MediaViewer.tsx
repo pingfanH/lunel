@@ -6,10 +6,11 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 type MediaViewerProps = {
   visible: boolean;
   imageUri: string;
+  imageHeaders?: Record<string, string>;
   onClose: () => void;
 };
 
-export default function MediaViewer({ visible, imageUri, onClose }: MediaViewerProps) {
+export default function MediaViewer({ visible, imageUri, imageHeaders, onClose }: MediaViewerProps) {
   const { colors } = useTheme();
   const { top: topInset } = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
@@ -42,7 +43,7 @@ export default function MediaViewer({ visible, imageUri, onClose }: MediaViewerP
           </Pressable>
         </View>
         <Image
-          source={{ uri: imageUri }}
+          source={{ uri: imageUri, headers: imageHeaders }}
           style={{
             width,
             height: height * 0.78,

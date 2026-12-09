@@ -1,5 +1,9 @@
-import React, { memo, useMemo, useRef } from 'react';
+import React, { memo, useEffect, useMemo, useRef } from 'react';
 import { View, Text, StyleSheet } from 'react-native';
+import ConversationToolList from './ConversationToolList';
+import { WorkspacePaneContext } from './WorkspaceTitle';
+import { useConversationToolRecords, type ConversationToolScope } from '@/plugins/conversationTools';
+import { useConnection } from '@/contexts/ConnectionContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { usePlugins } from '@/plugins';
 import { PluginPanelProps } from '@/plugins/types';
@@ -8,14 +12,18 @@ import { useTranslation } from 'react-i18next';
 // Memoized panel wrapper - only re-renders when isActive changes
 const MemoizedPanel = memo(function MemoizedPanel({
   component: PanelComponent,
+  pluginId,
   instanceId,
   isActive,
   bottomBarHeight,
+  conversationScope,
 }: {
   component: React.ComponentType<PluginPanelProps>;
+  pluginId: string;
   instanceId: string;
   isActive: boolean;
   bottomBarHeight: number;
+  conversationScope?: ConversationToolScope;
 }) {
   return (
     <View
@@ -27,7 +35,10 @@ const MemoizedPanel = memo(function MemoizedPanel({
       ]}
       pointerEvents={isActive ? 'auto' : 'none'}
     >
-      <PanelComponent instanceId={instanceId} isActive={isActive} bottomBarHeight={bottomBarHeight} />
+      <WorkspacePaneContext.Provider value={isActive ? pluginId : null}>
+        <PanelComponent instanceId={instanceId} isActive={isActive} bottomBarHeight={bottomBarHeight}
+          conversationScope={conversationScope} />
+      </WorkspacePaneContext.Provider>
     </View>
   );
 }, (prevProps, nextProps) => {
@@ -36,6 +47,7 @@ const MemoizedPanel = memo(function MemoizedPanel({
   if (prevProps.isActive !== nextProps.isActive) return false;
   if (prevProps.instanceId !== nextProps.instanceId) return false;
   if (prevProps.bottomBarHeight !== nextProps.bottomBarHeight) return false;
+  if (prevProps.conversationScope !== nextProps.conversationScope) return false;
   // Don't re-render inactive panels at all
   if (!nextProps.isActive) return true;
   return true;
@@ -43,7 +55,14 @@ const MemoizedPanel = memo(function MemoizedPanel({
 
 export default function PluginRenderer({ paddingBottom = 0, bottomBarHeight = 0 }: { paddingBottom?: number; bottomBarHeight?: number }) {
   const { colors } = useTheme();
-  const { openTabs, activeTabId, getPlugin } = usePlugins();
+  const { pocketServer, pocketWorkspaceId, activeConnectionId, connectionEpoch } = useConnection();
+  const { openTabs, activeTabId, getPlugin, conversationScope, allToolRecords, toolRecordRequest, openTab } = usePlugins();
+  const recordsLoaded = useConversationToolRecords() !== null;
+  useEffect(() => {
+    if (!toolRecordRequest || toolRecordRequest.scope.key !== conversationScope?.key || allToolRecords) return;
+    const current = openTabs.find(tab => tab.id === activeTabId)?.pluginId;
+    if (current !== toolRecordRequest.tool) openTab(toolRecordRequest.tool);
+  }, [activeTabId, allToolRecords, conversationScope?.key, openTab, openTabs, toolRecordRequest]);
   const { t } = useTranslation();
 
   // Memoize the tabs to render - only changes when openTabs changes
@@ -81,19 +100,30 @@ export default function PluginRenderer({ paddingBottom = 0, bottomBarHeight = 0 
       {tabsToRender.map((tab) => {
         if (!tab) return null;
         // Don't render until the tab has been active at least once
-        if (!mountedTabIds.current.has(tab.id)) return null;
-        const isActive = tab.id === activeTabId;
+        if (!mountedTabIds.current.has(tab.id) && tab.pluginId !== 'ai') return null;
+        const isActive = !allToolRecords && tab.id === activeTabId;
+        const scoped = tab.pluginId === 'browser' || tab.pluginId === 'editor';
+        if (scoped && (!recordsLoaded || !conversationScope)) return null;
+        const key = scoped ? `${tab.id}:${conversationScope!.key}`
+          : tab.pluginId === 'ai' && pocketServer
+            ? `${tab.id}:${activeConnectionId ?? pocketServer}:${connectionEpoch}`
+          : pocketServer && ['explorer', 'git'].includes(tab.pluginId)
+            ? `${tab.id}:${pocketServer}:${pocketWorkspaceId ?? ''}`
+            : tab.id;
 
         return (
           <MemoizedPanel
-            key={tab.id}
+            key={key}
+            conversationScope={scoped ? conversationScope ?? undefined : undefined}
             component={tab.component}
+            pluginId={tab.pluginId}
             instanceId={tab.id}
             isActive={isActive}
             bottomBarHeight={bottomBarHeight}
           />
         );
       })}
+      {allToolRecords && <ConversationToolList tool={allToolRecords} />}
     </View>
   );
 }

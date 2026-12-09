@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { useConnection, Message } from '../contexts/ConnectionContext';
-import type { AiBackend, AIEvent, AISession, AIMessage, AIAgent, AIProvider, ModelRef, PermissionResponse, AIFileAttachment, CodexPromptOptions } from '../plugins/core/ai/types';
+import type { AiBackend, AIEvent, AISession, AIMessage, AIAgent, AIProvider, ModelRef, PermissionResponse, AIFileAttachment, CodexPromptOptions, CodexCommand, CodexGoal, CodexSkill } from '../plugins/core/ai/types';
+
+export class PromptOutcomeUnknownError extends Error {
+  constructor(readonly submissionId: string, message: string) {
+    super(message);
+  }
+}
 
 export interface AIEvents {
   onEvent?: (event: AIEvent) => void;
@@ -89,9 +95,40 @@ export function useAI(events?: AIEvents) {
     backend: AiBackend = 'opencode',
     files?: AIFileAttachment[],
     codexOptions?: CodexPromptOptions,
-  ): Promise<void> => {
-    const response = await sendData('ai', 'prompt', { sessionId, text, model, agent, backend, files, codexOptions });
-    if (!response.ok) throw new Error(response.error?.message || 'Failed to send prompt');
+    followUp = false,
+    clientSubmissionId?: string,
+    skills?: Pick<CodexSkill, "name" | "path">[],
+  ): Promise<string | undefined> => {
+    const action = followUp && backend === 'codex' ? 'steer' : 'prompt';
+    const response = await sendData('ai', action, { sessionId, text, model, agent, backend, files, codexOptions, clientSubmissionId, skills });
+    const { submissionId } = response.payload ?? {};
+    if (!response.ok) {
+      const message = response.error?.message || 'Failed to send prompt';
+      if (response.error?.code === 'submission-pending' && typeof submissionId === 'string') {
+        throw new PromptOutcomeUnknownError(submissionId, message);
+      }
+      throw new Error(message);
+    }
+    return typeof submissionId === 'string' ? submissionId : undefined;
+  }, [sendData]);
+
+  const getPromptSubmission = useCallback(async (sessionId: string, submissionId: string) => {
+    const response = await sendData('ai', 'getPromptSubmission', { sessionId, submissionId });
+    if (!response.ok) return { state: 'pending' };
+    const { state, message } = response.payload;
+    return { state, message: typeof message === 'string' ? message : undefined };
+  }, [sendData]);
+
+  const listCodexSkills = useCallback(async (sessionId?: string) => {
+    const response = await sendData('ai', 'codexSkills', { sessionId, backend: 'codex' });
+    if (!response.ok) throw new Error(response.error?.message || 'Failed to load Codex skills');
+    return response.payload.skills as CodexSkill[];
+  }, [sendData]);
+
+  const runCodexCommand = useCallback(async (sessionId: string, command: CodexCommand, argument = '') => {
+    const response = await sendData('ai', 'codexCommand', { sessionId, backend: 'codex', command, argument });
+    if (!response.ok) throw new Error(response.error?.message || 'Codex command failed');
+    return response.payload as { goal?: CodexGoal | null; cleared?: boolean; session?: AISession };
   }, [sendData]);
 
   const abort = useCallback(async (sessionId: string, backend: AiBackend = 'opencode'): Promise<void> => {
@@ -170,6 +207,9 @@ export function useAI(events?: AIEvents) {
     getMessages,
     getStatuses,
     sendPrompt,
+    getPromptSubmission,
+    listCodexSkills,
+    runCodexCommand,
     abort,
     getAgents,
     getProviders,

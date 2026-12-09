@@ -1,4 +1,5 @@
 import { ComponentType } from 'react';
+import type { ConversationToolScope } from './conversationTools';
 
 // Icon props compatible with lucide-react-native
 // Lucide icons accept size (single value) or width/height separately
@@ -53,6 +54,7 @@ export interface PluginPanelProps {
   instanceId: string;
   isActive: boolean;
   bottomBarHeight: number;
+  conversationScope?: ConversationToolScope;
 }
 
 // Bottom bar configuration

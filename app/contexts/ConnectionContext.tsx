@@ -1,10 +1,14 @@
 import React, { createContext, useContext, useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
-import { AppState } from 'react-native';
-import { configureProxy, startPortServers, stopAllServers } from '@/lib/proxyServer';
+import { AppState, Platform } from 'react-native';
+import { configureProxy, startLunelBrowserProxy, startPortServers, stopAllServers, type BrowserProxy } from '@/lib/proxyServer';
+import { startPocketBrowserProxy } from '@/lib/browserProxy';
 import { logger } from '@/lib/logger';
 import { V2SessionTransport } from '@/lib/transport/v2';
+import { PocketTransport } from '@/lib/transport/pocket';
+import { PocketError, pocketError, pocketOrigin, pocketRequest, type PocketSession } from '@/lib/pocket-api';
+import { pocketConnectionId } from '@/lib/pocket-connections';
 
 const DEFAULT_GATEWAY = 'wss://gateway.lunel.dev';
 const MANAGER_URL = 'https://manager.lunel.dev';
@@ -86,6 +90,7 @@ interface ManagerHealthProbeResult {
 }
 
 export interface StoredSession {
+  pocketOrigin?: string;
   sessionCode: string | null;
   sessionPassword: string;
   gateways: string[];
@@ -110,15 +115,22 @@ interface ConnectionContextType {
   interactionBlockReason: 'offline' | 'reconnecting' | null;
   trackedProxyPorts: number[];
   discoveredProxyPorts: number[];
+  pocketServer: string | null;
+  pocketWorkspaceId: string | null;
+  activeConnectionId: string | null;
+  connectionEpoch: number;
+  selectPocketWorkspace: (threadId: string) => void;
+  connectPocket: (address: string, code: string) => Promise<void>;
   connect: (code: string) => Promise<void>;
-  resumeSession: (session: StoredSession) => Promise<void>;
-  getStoredSession: () => Promise<StoredSession | null>;
+  resumeSession: (session: StoredSession, automatic?: boolean) => Promise<void>;
+  claimStartupPocketSession: (lastPaired: PairedSession | undefined) => PairedSession | null;
   getPairedSessions: () => Promise<PairedSession[]>;
   revokePairedSession: (secret: string) => Promise<void>;
   removePairedSession: (secret: string) => Promise<void>;
   clearStoredSession: () => Promise<void>;
   endSession: () => Promise<void>;
   disconnect: () => void;
+  startBrowserProxy: () => Promise<BrowserProxy>;
   refreshProxyState: () => Promise<void>;
   trackProxyPort: (port: number) => Promise<void>;
   untrackProxyPort: (port: number) => Promise<void>;
@@ -143,13 +155,19 @@ const fallbackConnectionContext: ConnectionContextType = {
   interactionBlockReason: null,
   trackedProxyPorts: [],
   discoveredProxyPorts: [],
+  pocketServer: null,
+  pocketWorkspaceId: null,
+  activeConnectionId: null,
+  connectionEpoch: 0,
+  selectPocketWorkspace: () => {},
+  connectPocket: async () => { throw unavailableConnectionError(); },
   connect: async () => {
     throw unavailableConnectionError();
   },
   resumeSession: async () => {
     throw unavailableConnectionError();
   },
-  getStoredSession: async () => null,
+  claimStartupPocketSession: () => null,
   getPairedSessions: async () => [],
   revokePairedSession: async () => {
     throw unavailableConnectionError();
@@ -160,6 +178,9 @@ const fallbackConnectionContext: ConnectionContextType = {
   clearStoredSession: async () => {},
   endSession: async () => {},
   disconnect: () => {},
+  startBrowserProxy: async () => {
+    throw unavailableConnectionError();
+  },
   refreshProxyState: async () => {
     throw unavailableConnectionError();
   },
@@ -308,6 +329,15 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
   const [trackedProxyPorts, setTrackedProxyPorts] = useState<number[]>([]);
   const [discoveredProxyPorts, setDiscoveredProxyPorts] = useState<number[]>([]);
 
+  const [pocketServer, setPocketServer] = useState<string | null>(null);
+  const [pocketWorkspaceId, setPocketWorkspaceId] = useState<string | null>(null);
+  const [activeConnectionId, setActiveConnectionId] = useState<string | null>(null);
+  const [connectionEpoch, setConnectionEpoch] = useState(0);
+  const pocketWorkspaceThread = useRef<string | null>(null);
+  const pocketTransport = useRef<PocketTransport | null>(null);
+  const pocketAttempt = useRef<AbortController | null>(null);
+  const startupPocketChecked = useRef(false);
+
   const v2TransportRef = useRef<V2SessionTransport | null>(null);
   const connectionGenerationRef = useRef(0);
   const pendingRequestsRef = useRef<Map<string, PendingRequest>>(new Map());
@@ -417,6 +447,15 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
   }, [getPairedSessions, persistPairedSessions]);
 
   const revokePairedSession = useCallback(async (secret: string): Promise<void> => {
+    const stored = (await getPairedSessions()).find(entry => entry.sessionPassword === secret);
+    if (stored?.pocketOrigin) {
+      try {
+        await pocketRequest({ origin: pocketOrigin(stored.pocketOrigin), token: secret }, 'logout', {});
+      } catch (error) {
+        if (!(error instanceof PocketError && error.status === 401)) throw error;
+      }
+      return;
+    }
     const response = await fetch(new URL('/v2/revoke', MANAGER_URL).toString(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -442,7 +481,7 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
       // ignore json parse failures and use fallback message
     }
     throw new Error(message);
-  }, []);
+  }, [getPairedSessions]);
 
   const savePairedSession = useCallback(async (
     session: StoredSession,
@@ -451,6 +490,7 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
     const existing = await getPairedSessions();
     const previous = existing.find((entry) => entry.sessionPassword === session.sessionPassword);
     const next: PairedSession = {
+      ...(session.pocketOrigin && { pocketOrigin: session.pocketOrigin }),
       sessionCode: session.sessionCode,
       sessionPassword: session.sessionPassword,
       gateways: session.gateways,
@@ -466,8 +506,12 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
     await persistPairedSessions(deduped.slice(0, 50));
   }, [getPairedSessions, persistPairedSessions]);
 
-  const getStoredSession = useCallback(async (): Promise<StoredSession | null> => {
-    return null;
+  const claimStartupPocketSession = useCallback((lastPaired: PairedSession | undefined) => {
+    if (Platform.OS !== 'android' || startupPocketChecked.current) return null;
+    startupPocketChecked.current = true;
+    if (!lastPaired?.pocketOrigin || manualDisconnectRef.current || sessionPasswordRef.current ||
+        pocketAttempt.current || pocketTransport.current || v2TransportRef.current) return null;
+    return lastPaired;
   }, []);
 
   const clearStoredSession = useCallback(async (): Promise<void> => {
@@ -588,17 +632,56 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
     });
   }, [generateId]);
 
-  const sendControl = useCallback((ns: string, action: string, payload?: Record<string, unknown>, timeoutMs?: number) => {
-    return sendMessageV2(ns, action, payload, timeoutMs);
-  }, [sendMessageV2]);
+  const sendControl = useCallback(async (ns: string, action: string, payload?: Record<string, unknown>, timeoutMs?: number) => {
+    const transport = pocketTransport.current;
+    if (!transport) return sendMessageV2(ns, action, payload, timeoutMs);
+    try {
+      return await transport.dispatch(generateId(), ns, action, payload);
+    } catch (error) {
+      if (transport === pocketTransport.current && error instanceof PocketError && error.status === 401) {
+        setSessionState('expired');
+        setStatus('error');
+        setError(pocketError(error));
+      }
+      throw error;
+    }
+  }, [generateId, sendMessageV2]);
 
   sendControlRef.current = sendControl;
 
-  const sendData = useCallback((ns: string, action: string, payload?: Record<string, unknown>, timeoutMs?: number) => {
-    return sendMessageV2(ns, action, payload, timeoutMs);
-  }, [sendMessageV2]);
+  const startBrowserProxy = useCallback(async () => {
+    if (pocketTransport.current) return startPocketBrowserProxy(pocketTransport.current.session);
+    const response = await sendControl('proxy', 'browserPort');
+    const port = (response.payload as { port?: number } | undefined)?.port;
+    if (!response.ok || typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('The connected Lunel CLI does not support remote browsing');
+    }
+    return startLunelBrowserProxy(port);
+  }, [sendControl]);
+
+  const selectPocketWorkspace = useCallback((threadId: string) => {
+    const transport = pocketTransport.current;
+    if (!transport || pocketWorkspaceThread.current === threadId) return;
+    pocketWorkspaceThread.current = threadId;
+    transport.setWorkspace(threadId);
+    setPocketWorkspaceId(threadId);
+    void transport.workspaceInfo().then(info => {
+      if (pocketTransport.current !== transport || pocketWorkspaceThread.current !== threadId) return;
+      setCapabilities(previous => previous && {
+        ...previous, rootDir: info.rootDir,
+        namespaces: ['ai', 'fs', 'git', 'editor', ...(info.terminal ? ['terminal'] : [])],
+      });
+    }).catch(() => {});
+  }, []);
+
+  const sendData = sendControl;
 
   const fireData = useCallback((ns: string, action: string, payload: Record<string, unknown> = {}) => {
+    const pocket = pocketTransport.current;
+    if (pocket && ns === 'terminal' && (action === 'write' || action === 'scroll')) {
+      void pocket.writeTerminal(action, payload).catch(() => {});
+      return;
+    }
     const transport = v2TransportRef.current;
     if (!transport) return;
     const id = generateId();
@@ -1255,6 +1338,14 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
 
   const cleanupSockets = useCallback((clearState: boolean) => {
     logger.info('connection', 'cleaning up sockets', { clearState });
+    pocketAttempt.current?.abort();
+    pocketAttempt.current = null;
+    pocketTransport.current?.close();
+    pocketTransport.current = null;
+    setPocketServer(null);
+    setActiveConnectionId(null);
+    pocketWorkspaceThread.current = null;
+    setPocketWorkspaceId(null);
     v2TransportRef.current?.close();
     v2TransportRef.current = null;
     stopAllServers();
@@ -1299,6 +1390,75 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
     await clearStoredSession();
   }, [clearStoredSession, sendPlaintextSystemRequestV2]);
 
+  const activatePocket = useCallback(async (address: string, credential: { code: string } | { token: string }, automatic = false) => {
+    if (Platform.OS !== 'android') throw new Error('Pocket 连接目前仅支持 Android。');
+    const origin = pocketOrigin(address);
+    manualDisconnectRef.current = true;
+    cleanupSockets(true);
+    const attempt = new AbortController();
+    pocketAttempt.current = attempt;
+    setStatus('connecting');
+    setSessionState('pending');
+    let paired: PocketSession | undefined;
+    try {
+      const token = 'token' in credential ? credential.token :
+        (await pocketRequest<{ token: string }>({ origin }, 'pair', credential, attempt.signal)).token;
+      if (!/^[a-f0-9]{64}$/.test(token)) throw new Error('Pocket 返回了无效的配对凭据。');
+      const session = { origin, token };
+      if ('code' in credential) paired = session;
+      const { defaultParent } = await pocketRequest<{ defaultParent: string }>(
+        session, 'new-session/options', undefined, attempt.signal, automatic ? 6_000 : undefined,
+      );
+      if (attempt.signal.aborted) throw new Error('连接已取消。');
+      const nextCapabilities = {
+        hostname: new URL(origin).host,
+        rootDir: defaultParent,
+        version: 'pocket',
+        namespaces: ['ai'],
+        platform: '',
+      };
+      await savePairedSession({
+        pocketOrigin: origin,
+        sessionCode: null,
+        sessionPassword: token,
+        gateways: [],
+        savedAt: Date.now(),
+      }, nextCapabilities);
+      if (attempt.signal.aborted) throw new Error('连接已取消。');
+      pocketTransport.current = new PocketTransport(session, defaultParent, message => {
+        for (const handler of dataEventHandlersRef.current) handler(message);
+      });
+      const transport = pocketTransport.current;
+      setPocketServer(origin);
+      setActiveConnectionId(pocketConnectionId(origin, defaultParent));
+      setConnectionEpoch(previous => previous + 1);
+      setCapabilities(nextCapabilities);
+      void transport.workspaceInfo().then(info => {
+        if (pocketTransport.current !== transport || pocketWorkspaceThread.current) return;
+        setCapabilities({ ...nextCapabilities, rootDir: info.rootDir,
+          namespaces: ['ai', 'fs', 'git', 'editor', ...(info.terminal ? ['terminal'] : [])] });
+      }).catch(() => {});
+      setSessionState('active');
+      setStatus('connected');
+    } catch (error) {
+      if (paired) await pocketRequest(paired, 'logout', {}).catch(() => {});
+      const message = error instanceof PocketError && error.status === 401 && 'token' in credential
+        ? 'Session expired. Pair this device again.'
+        : pocketError(error);
+      if (!attempt.signal.aborted) {
+        setSessionState('idle');
+        setStatus('error');
+        setError(message);
+      }
+      throw error instanceof PocketError ? new PocketError(message, error.status) : new Error(message);
+    } finally {
+      if (pocketAttempt.current === attempt) pocketAttempt.current = null;
+    }
+  }, [cleanupSockets, savePairedSession]);
+
+  const connectPocket = useCallback((address: string, code: string) =>
+    activatePocket(address, { code: code.trim() }), [activatePocket]);
+
   const connect = useCallback(async (payload: string) => {
     logger.info('connection', 'connect requested', { payloadPreview: payload.trim().slice(0, 32) });
     manualDisconnectRef.current = false;
@@ -1335,6 +1495,8 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
     setStatus('connecting');
     setError(null);
     setSessionCode(parsed.code);
+    setActiveConnectionId(`lunel:${parsed.code}`);
+    setConnectionEpoch(previous => previous + 1);
 
     sessionCodeRef.current = assembled.code;
     sessionPasswordRef.current = assembled.password;
@@ -1374,7 +1536,11 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
     }
   }, [assembleWithCode, cleanupSockets, connectToGatewayV2, getAssignedProxyUrl]);
 
-  const resumeSession = useCallback(async (stored: StoredSession) => {
+  const resumeSession = useCallback(async (stored: StoredSession, automatic = false) => {
+    if (stored?.pocketOrigin) {
+      await activatePocket(stored.pocketOrigin, { token: stored.sessionPassword }, automatic);
+      return;
+    }
     logger.info('connection', 'resume requested', {
       hasSessionCode: Boolean(stored?.sessionCode),
       gatewayCount: stored?.gateways?.length ?? 0,
@@ -1397,6 +1563,8 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
     setStatus('connecting');
     setError(null);
     setSessionCode(stored.sessionCode || null);
+    setActiveConnectionId(`lunel:${stored.sessionCode || 'local'}`);
+    setConnectionEpoch(previous => previous + 1);
 
     try {
       sessionCodeRef.current = stored.sessionCode || null;
@@ -1436,7 +1604,7 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
       setError(lastError.message);
       throw lastError;
     }
-  }, [claimReattach, cleanupSockets, connectToGatewayV2]);
+  }, [activatePocket, claimReattach, cleanupSockets, connectToGatewayV2]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
@@ -1559,15 +1727,22 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
       interactionBlockReason,
       trackedProxyPorts,
       discoveredProxyPorts,
-      connect,
+    pocketServer,
+    pocketWorkspaceId,
+    activeConnectionId,
+    connectionEpoch,
+    selectPocketWorkspace,
+    connectPocket,
+    connect,
     resumeSession,
-    getStoredSession,
+    claimStartupPocketSession,
     getPairedSessions,
     revokePairedSession,
     removePairedSession,
     clearStoredSession,
     endSession,
     disconnect,
+    startBrowserProxy,
     refreshProxyState,
     trackProxyPort,
     untrackProxyPort,
@@ -1575,7 +1750,7 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
     sendData,
     fireData,
     onDataEvent,
-  }), [status, sessionState, sessionCode, capabilities, error, isReconnecting, interactionBlockReason, trackedProxyPorts, discoveredProxyPorts, connect, resumeSession, getStoredSession, getPairedSessions, revokePairedSession, removePairedSession, clearStoredSession, endSession, disconnect, refreshProxyState, trackProxyPort, untrackProxyPort, sendControl, sendData, fireData, onDataEvent]);
+  }), [status, sessionState, sessionCode, capabilities, error, isReconnecting, interactionBlockReason, trackedProxyPorts, discoveredProxyPorts, pocketServer, pocketWorkspaceId, activeConnectionId, connectionEpoch, selectPocketWorkspace, connectPocket, connect, resumeSession, claimStartupPocketSession, getPairedSessions, revokePairedSession, removePairedSession, clearStoredSession, endSession, disconnect, startBrowserProxy, refreshProxyState, trackProxyPort, untrackProxyPort, sendControl, sendData, fireData, onDataEvent]);
 
   return (
     <ConnectionContext.Provider value={value}>

@@ -35,6 +35,8 @@ const WORKSPACE_STORAGE_KEY = "@lunel_workspace";
 interface PluginBottomBarProps {
   openTab: (pluginId: string) => string;
   setActiveTab: (instanceId: string) => void;
+  placement?: "bottom" | "drawer";
+  onNavigate?: () => void;
 }
 
 interface BottomBarState {
@@ -46,6 +48,7 @@ const NAV_ITEMS = [
   { id: "ai", label: "AI", Icon: Sparkles },
   { id: "browser", label: "Browser", Icon: Globe },
   { id: "editor", label: "Editor", Icon: Code2 },
+  { id: "explorer", label: "Files", Icon: Folder },
   { id: "terminal", label: "Terminal", Icon: Terminal },
   { id: "git", label: "Git", Icon: GitBranch },
   { id: "tabs", label: "Tabs", Icon: LayoutGrid },
@@ -74,8 +77,8 @@ const NavItem = memo(function NavItem({
   onPress,
   activeColor,
   inactiveColor,
-  activeBg,
-  activeBorder,
+  selectedBackground,
+  inDrawer,
   labelStyle,
 }: {
   item: typeof NAV_ITEMS[number];
@@ -83,21 +86,29 @@ const NavItem = memo(function NavItem({
   onPress: () => void;
   activeColor: string;
   inactiveColor: string;
-  activeBg: string;
-  activeBorder: string;
+  selectedBackground: string;
+  inDrawer: boolean;
   labelStyle: object;
 }) {
   const { Icon } = item;
   const { t } = useTranslation();
+  const color = isActive || inDrawer ? activeColor : inactiveColor;
   return (
     <TouchableOpacity
       onPress={onPress}
-      style={[styles.navItem, { opacity: isActive ? 1 : 0.75 }]}
+      accessibilityRole="button"
+      accessibilityState={{ selected: isActive }}
+      style={[
+        styles.navItem,
+        inDrawer
+          ? [styles.drawerNavItem, isActive && { backgroundColor: selectedBackground }]
+          : { opacity: isActive ? 1 : 0.75 },
+      ]}
       activeOpacity={0.7}
     >
-      <Icon size={23} color={isActive ? activeColor : inactiveColor} strokeWidth={1.75} />
-      <Text style={[styles.label, labelStyle, { color: isActive ? activeColor : inactiveColor }]}>
-        {t(`nav.${item.id}`)}
+      <Icon size={inDrawer ? 22 : 23} color={color} strokeWidth={1.75} />
+      <Text style={[styles.label, inDrawer && styles.drawerLabel, labelStyle, { color }]}>
+        {inDrawer && item.id === "tabs" ? t("nav.more") : t(`nav.${item.id}`)}
       </Text>
     </TouchableOpacity>
   );
@@ -106,11 +117,14 @@ const NavItem = memo(function NavItem({
 export default function PluginBottomBar({
   openTab,
   setActiveTab,
+  placement = "bottom",
+  onNavigate,
 }: PluginBottomBarProps) {
   const { colors, fonts } = useTheme();
   const { t } = useTranslation();
-  const { getPlugin } = usePlugins();
+  const { getPlugin, showAllToolRecords } = usePlugins();
   const { bottom: bottomInset } = useSafeAreaInsets();
+  const inDrawer = placement === "drawer";
 
   const [renderKey, setRenderKey] = useState(0);
   const [isTabsModalVisible, setIsTabsModalVisible] = useState(false);
@@ -178,6 +192,11 @@ export default function PluginBottomBar({
   }, []);
 
   const handlePress = useCallback((pluginId: string) => {
+    if (inDrawer && (pluginId === "browser" || pluginId === "editor")) {
+      showAllToolRecords(pluginId);
+      onNavigate?.();
+      return;
+    }
     if (pluginId === "tabs") {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       openTabsModal();
@@ -198,7 +217,8 @@ export default function PluginBottomBar({
     } else {
       openTab(pluginId);
     }
-  }, [openTab, openTabsModal, setActiveTab]);
+    onNavigate?.();
+  }, [inDrawer, openTab, openTabsModal, setActiveTab, showAllToolRecords, onNavigate]);
 
   const { openTabs, activeTabId } = stateRef.current;
   const activePluginId = openTabs.find((t) => t.id === activeTabId)?.pluginId ?? "";
@@ -227,21 +247,24 @@ export default function PluginBottomBar({
     }
     setIsTabsModalVisible(false);
     setIsTabsModalMounted(false);
-  }, [openTab, setActiveTab]);
+    onNavigate?.();
+  }, [openTab, setActiveTab, onNavigate]);
 
   return (
     <View
       style={[
         styles.container,
+        inDrawer && styles.drawerContainer,
         {
-          paddingBottom: bottomInset,
+          paddingBottom: inDrawer ? 6 : bottomInset,
           backgroundColor: colors.bg.base,
           borderTopColor: colors.border.secondary,
+          borderBottomColor: colors.border.secondary,
         },
       ]}
       key={renderKey}
     >
-      {NAV_ITEMS.map((item) => (
+      {NAV_ITEMS.filter(item => item.id !== "explorer" || inDrawer).map((item) => (
         <NavItem
           key={item.id}
           item={item}
@@ -249,8 +272,8 @@ export default function PluginBottomBar({
           onPress={() => handlePress(item.id)}
           activeColor={activeColor}
           inactiveColor={inactiveColor}
-          activeBg="transparent"
-          activeBorder="transparent"
+          selectedBackground={colors.bg.raised}
+          inDrawer={inDrawer}
           labelStyle={labelStyle}
         />
       ))}
@@ -337,6 +360,26 @@ const styles = StyleSheet.create({
     paddingTop: 10,
     paddingHorizontal: 8,
   },
+  drawerContainer: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    paddingHorizontal: 0,
+    paddingTop: 0,
+    marginHorizontal: 15,
+    marginBottom: 13,
+    borderTopWidth: 0,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  drawerNavItem: {
+    flex: 0,
+    flexDirection: "row",
+    justifyContent: "flex-start",
+    minHeight: 46,
+    gap: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
   navItem: {
     flex: 1,
     alignItems: "center",
@@ -348,6 +391,7 @@ const styles = StyleSheet.create({
     fontSize: 10,
     textAlign: "center",
   },
+  drawerLabel: { flexShrink: 1, fontSize: 16, textAlign: "left" },
   modalBackdrop: {
     ...StyleSheet.absoluteFillObject,
   },

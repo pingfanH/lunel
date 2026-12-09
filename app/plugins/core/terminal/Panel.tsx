@@ -1517,8 +1517,8 @@ export default function TerminalPanel({
       // Auto-focus to bring up keyboard for new terminal
       setTimeout(() => focusInput(), 200);
     } catch (err) {
-      console.error("Failed to spawn terminal:", err);
       setTabs((prev) => prev.filter((t) => t.id !== newId));
+      Alert.alert(t('common.error'), err instanceof Error ? err.message : String(err));
     }
   }, [isConnected, spawn]);
 

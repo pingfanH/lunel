@@ -16,6 +16,7 @@ import type {
   ProviderInfo,
   SessionInfo,
   ShareInfo,
+  SkillSelection,
 } from "./interface.js";
 
 interface JsonRpcRequest {
@@ -83,6 +84,22 @@ interface PendingQuestionRequest {
 }
 
 type PartType = "text" | "reasoning" | "plan" | "tool" | "file-change" | "step-start" | "step-finish";
+
+const ACTIVITY_ITEM_TYPES = new Set([
+  "hookprompt",
+  "functioncalloutput",
+  "mcptoolcall",
+  "dynamictoolcall",
+  "collabagenttoolcall",
+  "subagentactivity",
+  "websearch",
+  "imageview",
+  "sleep",
+  "imagegeneration",
+  "enteredreviewmode",
+  "exitedreviewmode",
+  "contextcompaction",
+]);
 
 const THREAD_LIST_SOURCE_KINDS = ["cli", "vscode", "appServer", "exec", "unknown"];
 const CODEX_AGENTS = [
@@ -394,63 +411,109 @@ export class CodexProvider implements AIProvider {
     agent?: string,
     files: FileAttachment[] = [],
     codexOptions?: CodexPromptOptions,
+    skills: SkillSelection[] = [],
   ): Promise<{ ack: true }> {
     const session = this.ensureLocalSession(sessionId);
     session.updatedAt = Date.now();
 
-    (async () => {
-      try {
-        const modelId = await this.resolveModelId(model);
-        const modelInfo = await this.fetchModelById(modelId);
-        const effortLevels = modelInfo?.supportedReasoningEfforts.map((effort) => effort.reasoningEffort) ?? [];
-        const defaultEffort = modelInfo?.defaultReasoningEffort ?? effortLevels[0] ?? "medium";
-        const requestedEffort = codexOptions?.reasoningEffort;
-        const reasoningEffort = requestedEffort && effortLevels.includes(requestedEffort)
-          ? requestedEffort
-          : defaultEffort;
-        const requestedSpeedTier = codexOptions?.speed && codexOptions.speed !== "default"
-          ? codexOptions.speed
-          : undefined;
-        const serviceTier = requestedSpeedTier && modelInfo?.additionalSpeedTiers.includes(requestedSpeedTier)
-          ? requestedSpeedTier
-          : undefined;
-        const collaborationMode = this.buildCollaborationMode(agent, modelId, reasoningEffort);
-        // Freshly created sessions already have a live backend thread from
-        // thread/start. Forcing thread/resume here can attach stale state to a
-        // brand-new session and trigger rollout lookup failures on turn/start.
-        await this.ensureThreadResumed(session.id, false, codexOptions, collaborationMode);
-        let imageUrlKey: "url" | "image_url" = "url";
-        while (true) {
-          try {
-            await this.call("turn/start", {
-              threadId: session.id,
-              input: this.makeTurnInputPayload(text, files, imageUrlKey),
-              ...(modelId ? { model: modelId } : {}),
-              ...(reasoningEffort ? { effort: reasoningEffort } : {}),
-              ...(serviceTier ? { serviceTier } : {}),
-              ...(collaborationMode ? { collaborationMode } : {}),
-            });
-            break;
-          } catch (err) {
-            if (
-              imageUrlKey === "url"
-              && files.length > 0
-              && this.shouldRetryTurnStartWithImageURLField(err)
-            ) {
-              imageUrlKey = "image_url";
-              continue;
-            }
-            throw err;
-          }
-        }
-      } catch (err) {
-        const message = (err as Error).message;
-        console.error("[codex] turn/start error:", message);
-        this.emitter?.({ type: "prompt_error", properties: { sessionId, error: message } });
-      }
-    })();
-
+    const modelId = await this.resolveModelId(model);
+    const modelInfo = await this.fetchModelById(modelId);
+    const effortLevels = modelInfo?.supportedReasoningEfforts.map((effort) => effort.reasoningEffort) ?? [];
+    const defaultEffort = modelInfo?.defaultReasoningEffort ?? effortLevels[0] ?? "medium";
+    const requestedEffort = codexOptions?.reasoningEffort;
+    const reasoningEffort = requestedEffort && effortLevels.includes(requestedEffort)
+      ? requestedEffort
+      : defaultEffort;
+    const requestedSpeedTier = codexOptions?.speed && codexOptions.speed !== "default"
+      ? codexOptions.speed
+      : undefined;
+    const serviceTier = requestedSpeedTier && modelInfo?.additionalSpeedTiers.includes(requestedSpeedTier)
+      ? requestedSpeedTier
+      : undefined;
+    const collaborationMode = this.buildCollaborationMode(agent, modelId, reasoningEffort);
+    // Freshly created sessions already have a live backend thread from
+    // thread/start. Forcing thread/resume here can attach stale state to a
+    // brand-new session and trigger rollout lookup failures on turn/start.
+    await this.ensureThreadResumed(session.id, false, codexOptions, collaborationMode);
+    await this.callWithTurnInput("turn/start", {
+      threadId: session.id,
+      ...(modelId ? { model: modelId } : {}),
+      ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+      ...(serviceTier ? { serviceTier } : {}),
+      ...(collaborationMode ? { collaborationMode } : {}),
+    }, text, files, await this.skillInputs(session.id, skills));
     return { ack: true };
+  }
+
+  async steer(sessionId: string, text: string, files: FileAttachment[] = [], skills: SkillSelection[] = []): Promise<{ ack: true }> {
+    const session = this.ensureLocalSession(sessionId);
+    const turnId = session.activeTurnId ?? await this.resolveInFlightTurnId(session.id);
+    if (!turnId) throw new Error("The active Codex turn has finished. Send the message again to start a new turn.");
+    await this.callWithTurnInput("turn/steer", { threadId: session.id, expectedTurnId: turnId }, text, files, await this.skillInputs(sessionId, skills));
+    return { ack: true };
+  }
+
+  async codexSkills(sessionId?: string) {
+    const cwd = sessionId ? this.ensureLocalSession(sessionId).cwd ?? process.cwd() : process.cwd();
+    const result = await this.call("skills/list", { cwds: [cwd] }) as { data: { skills: unknown[] }[] };
+    const skills = result.data.flatMap(scope => scope.skills.flatMap(row => {
+      const skill = row as { name: string; path: string; description: string; enabled?: boolean; interface?: { displayName?: string; shortDescription?: string } };
+      if (skill?.enabled !== true || typeof skill.name !== "string" || typeof skill.path !== "string") return [];
+      return [{ name: skill.name, path: skill.path, label: skill.interface?.displayName ?? skill.name,
+        description: skill.interface?.shortDescription ?? skill.description }];
+    }));
+    return { skills };
+  }
+
+  private async skillInputs(sessionId: string, selected: SkillSelection[]) {
+    if (!Array.isArray(selected) || selected.length > 16) throw new Error("Invalid skill selection");
+    if (!selected.length) return [];
+    const { skills } = await this.codexSkills(sessionId);
+    return selected.map(selection => {
+      if (!skills.some(skill => skill.name === selection?.name && skill.path === selection?.path)) {
+        throw new Error("Selected skill is no longer enabled in this workspace");
+      }
+      return { type: "skill", name: selection.name, path: selection.path };
+    });
+  }
+
+  async codexCommand(sessionId: string, command: string, argument: string): Promise<Record<string, unknown>> {
+    const threadId = this.ensureLocalSession(sessionId).id;
+    const value = argument.trim();
+    if (value.length > 16 * 1024) throw new Error("Command argument is too long");
+    await this.ensureThreadResumed(threadId);
+    switch (command) {
+      case "goal":
+        if (!value || value === "edit") return await this.call("thread/goal/get", { threadId }) as Record<string, unknown>;
+        if (value === "clear") return await this.call("thread/goal/clear", { threadId, origin: "user" }) as Record<string, unknown>;
+        return await this.call("thread/goal/set", {
+          threadId, origin: "user", status: value === "pause" ? "paused" : "active",
+          ...(!["pause", "resume"].includes(value) && { objective: value }),
+        }) as Record<string, unknown>;
+      case "compact":
+        if (value) throw new Error("/compact takes no argument");
+        return await this.call("thread/compact/start", { threadId }) as Record<string, unknown>;
+      case "review":
+        return await this.call("review/start", {
+          threadId, target: value ? { type: "custom", instructions: value } : { type: "uncommittedChanges" },
+        }) as Record<string, unknown>;
+      case "fork": {
+        if (value) throw new Error("/fork takes no argument");
+        const thread = this.extractThreadObject(await this.call("thread/fork", { threadId, excludeTurns: true }));
+        const id = this.extractThreadId(thread);
+        if (!id) throw new Error("Codex did not return the forked conversation");
+        const session = this.upsertSession({
+          id, title: this.extractThreadTitle(thread) || "Conversation",
+          createdAt: this.extractCreatedAt(thread) ?? Date.now(),
+          updatedAt: this.extractUpdatedAt(thread) ?? Date.now(),
+          cwd: this.extractThreadCwd(thread) ?? process.cwd(), archived: false,
+        });
+        this.resumedThreadIds.add(id);
+        return { session: this.toSessionInfo(session) };
+      }
+      default:
+        throw new Error("Unknown Codex command");
+    }
   }
 
   async abort(sessionId: string): Promise<Record<string, never>> {
@@ -788,16 +851,34 @@ export class CodexProvider implements AIProvider {
       case "turn/completed":
       case "turn/failed":
         if (session) {
+          const error = this.readString(this.asRecord(params.error).message)
+            ?? this.readString(params.message)
+            ?? "Turn failed";
+          const willRetry = params.willRetry === true || params.will_retry === true;
+          if (method === "turn/failed" && willRetry) {
+            this.emitRetryActivity(session, params, error);
+            this.emitter?.({
+              type: "session.retry",
+              properties: {
+                sessionID: session.id,
+                error,
+                willRetry: true,
+                threadId: this.readString(params.threadId) ?? this.readString(params.thread_id),
+                turnId: this.extractTurnId(params),
+                retryKey: `${session.id}:${this.extractTurnId(params) ?? session.activeTurnId ?? "session"}`,
+              },
+            });
+            return;
+          }
           session.activeTurnId = undefined;
           session.updatedAt = Date.now();
           this.finishAssistantTurn(session, params, method === "turn/failed");
           this.refreshSessionMetadata(session.id).catch(() => {
             // Best-effort metadata refresh for title/preview updates after a turn ends.
           });
-          this.emitter?.({ type: "session.idle", properties: { sessionID: session.id } });
+          this.emitter?.({ type: "session.idle", properties: { sessionID: session.id, turnFailed: method === "turn/failed" } });
           if (method === "turn/failed") {
-            const error = this.readString(this.asRecord(params.error).message) ?? "Turn failed";
-            this.emitter?.({ type: "session.error", properties: { sessionID: session.id, error } });
+            this.emitter?.({ type: "session.error", properties: { sessionID: session.id, error, willRetry: false } });
           }
         }
         return;
@@ -808,7 +889,23 @@ export class CodexProvider implements AIProvider {
           const error = this.readString(this.asRecord(params.error).message)
             ?? this.readString(params.message)
             ?? "Codex error";
-          this.emitter?.({ type: "session.error", properties: { sessionID: session.id, error } });
+          const willRetry = params.willRetry === true || params.will_retry === true;
+          if (willRetry) {
+            this.emitRetryActivity(session, params, error);
+            this.emitter?.({
+              type: "session.retry",
+              properties: {
+                sessionID: session.id,
+                error,
+                willRetry: true,
+                threadId: this.readString(params.threadId) ?? this.readString(params.thread_id),
+                turnId: this.extractTurnId(params),
+                retryKey: `${session.id}:${this.extractTurnId(params) ?? session.activeTurnId ?? "session"}`,
+              },
+            });
+          } else {
+            this.emitter?.({ type: "session.error", properties: { sessionID: session.id, error, willRetry: false } });
+          }
         }
         return;
 
@@ -925,14 +1022,17 @@ export class CodexProvider implements AIProvider {
       return;
     }
 
+    if (this.isActivityItemType(itemType)) {
+      this.emitActivityPart(session, params, false);
+      return;
+    }
+
     if (
       itemType === "toolcall"
       || itemType === "commandexecution"
       || itemType === "filechange"
       || itemType === "diff"
       || itemType === "plan"
-      || itemType === "contextcompaction"
-      || itemType === "enteredreviewmode"
     ) {
       this.emitStructuredToolPart(session, itemType, params, false);
       return;
@@ -948,14 +1048,17 @@ export class CodexProvider implements AIProvider {
 
     const item = this.extractIncomingItem(params);
     const itemType = this.normalizedItemType(this.readString(item.type) ?? "");
+    if (this.isActivityItemType(itemType)) {
+      this.emitActivityPart(session, params, true);
+      return true;
+    }
+
     if (
       itemType === "toolcall"
       || itemType === "commandexecution"
       || itemType === "filechange"
       || itemType === "diff"
       || itemType === "plan"
-      || itemType === "contextcompaction"
-      || itemType === "enteredreviewmode"
     ) {
       this.emitStructuredToolPart(session, itemType, params, true);
       return true;
@@ -1000,6 +1103,94 @@ export class CodexProvider implements AIProvider {
       type: partType,
       text: nextText,
     });
+  }
+
+  private isActivityItemType(type: string): boolean {
+    return ACTIVITY_ITEM_TYPES.has(type);
+  }
+
+  private activityText(type: string, item: Record<string, unknown>): string | undefined {
+    const stringValue = (key: string) => this.readString(item[key]);
+    switch (type) {
+      case "hookprompt":
+        return this.readArray(item.fragments)
+          .map((fragment) => this.readString(this.asRecord(fragment).text))
+          .filter((value): value is string => Boolean(value))
+          .join("\n") || undefined;
+      case "functioncalloutput":
+        return [stringValue("name"), stringValue("output")].filter(Boolean).join(" · ") || undefined;
+      case "mcptoolcall":
+        return [stringValue("server"), stringValue("tool")].filter(Boolean).join(" · ") || undefined;
+      case "dynamictoolcall":
+        return [stringValue("namespace"), stringValue("tool")].filter(Boolean).join(" · ") || undefined;
+      case "collabagenttoolcall":
+        return [stringValue("tool"), stringValue("prompt")].filter(Boolean).join(" · ") || undefined;
+      case "subagentactivity":
+        return [stringValue("kind"), stringValue("agentPath")].filter(Boolean).join(" · ") || undefined;
+      case "websearch":
+        return stringValue("query") ?? stringValue("action");
+      case "imageview":
+        return stringValue("path");
+      case "imagegeneration":
+        return stringValue("revisedPrompt") ?? stringValue("savedPath") ?? stringValue("status");
+      case "enteredreviewmode":
+      case "exitedreviewmode":
+        return stringValue("review");
+      case "contextcompaction":
+        return undefined;
+      default:
+        return stringValue("text") ?? stringValue("message") ?? stringValue("summary");
+    }
+  }
+
+  private emitActivityPart(
+    session: CodexSession,
+    params: Record<string, unknown>,
+    completed: boolean,
+  ): void {
+    const turnId = this.extractTurnId(params) ?? session.activeTurnId ?? `session:${session.id}`;
+    const messageId = this.ensureAssistantMessage(session, turnId);
+    const item = this.extractIncomingItem(params);
+    const type = this.normalizedItemType(this.readString(item.type) ?? "activity");
+    const itemId = this.extractItemId(params) ?? this.readString(item.id) ?? `activity:${type}`;
+    const status = this.readString(item.status)?.toLowerCase();
+    const state = status && ["failed", "error", "declined", "cancelled"].includes(status)
+      ? "error"
+      : completed ? "completed" : "running";
+    const text = this.activityText(type, item);
+    const output = item.output ?? item.result ?? item.error ?? item.contentItems ?? item.results;
+    const part: Record<string, unknown> = {
+      id: `${messageId}:activity:${itemId}`,
+      sessionID: session.id,
+      messageID: messageId,
+      type: "activity",
+      activityKind: type,
+      state,
+      input: item.arguments ?? item,
+      ...(text ? { text } : {}),
+      ...(output !== undefined ? { output } : {}),
+    };
+    this.upsertLocalMessagePart(session, messageId, part);
+    this.emitMessagePartEvent(session.id, messageId, "assistant", part);
+  }
+
+  private emitRetryActivity(session: CodexSession, params: Record<string, unknown>, error: string): void {
+    const turnId = this.extractTurnId(params) ?? session.activeTurnId ?? `session:${session.id}`;
+    const messageId = this.ensureAssistantMessage(session, turnId);
+    const part: Record<string, unknown> = {
+      // Codex updates this error text once per second with the remaining
+      // cooldown. Keep one activity per turn and replace it in place instead
+      // of creating a new row for every countdown value.
+      id: `${messageId}:activity:retry:${turnId}`,
+      sessionID: session.id,
+      messageID: messageId,
+      type: "activity",
+      activityKind: "retry",
+      state: "running",
+      text: error,
+    };
+    this.upsertLocalMessagePart(session, messageId, part);
+    this.emitMessagePartEvent(session.id, messageId, "assistant", part);
   }
 
   private emitStructuredToolPart(
@@ -1058,6 +1249,22 @@ export class CodexProvider implements AIProvider {
 
     const messageId = this.assistantMessageIdByTurnId.get(turnId);
     if (!messageId) return;
+
+    // A successful retry can still leave the last countdown row marked as
+    // running. Finish that row with the turn so its spinner does not outlive
+    // the response. Preserve the final error/countdown text for inspection.
+    const retryPartId = `${messageId}:activity:retry:${turnId}`;
+    const message = session.messages.find((entry) => entry.id === messageId);
+    const retryPart = message?.parts?.find((entry) => this.asRecord(entry).id === retryPartId);
+    if (retryPart) {
+      const retryRecord = this.asRecord(retryPart);
+      const finishedRetryPart: Record<string, unknown> = {
+        ...retryRecord,
+        state: failed ? "error" : "completed",
+      };
+      this.upsertLocalMessagePart(session, messageId, finishedRetryPart);
+      this.emitMessagePartEvent(session.id, messageId, "assistant", finishedRetryPart);
+    }
 
     const finishPartId = `${messageId}:finish`;
     const part: Record<string, unknown> = {
@@ -1520,7 +1727,8 @@ export class CodexProvider implements AIProvider {
       const turnObj = this.asRecord(turn);
       const status = this.normalizedItemType(this.readString(turnObj.status) ?? this.readString(this.asRecord(turnObj.status).type) ?? "");
       if (
-        status.includes("running")
+        status === "inprogress"
+        || status.includes("running")
         || status.includes("active")
         || status.includes("processing")
         || status.includes("started")
@@ -1620,6 +1828,11 @@ export class CodexProvider implements AIProvider {
           || type === "collabagenttoolcall"
           || type === "websearch"
           || type === "imageview"
+          || type === "hookprompt"
+          || type === "functioncalloutput"
+          || type === "subagentactivity"
+          || type === "sleep"
+          || type === "imagegeneration"
         ) {
           assistantMessageId = assistantMessageId ?? (turnId ? `assistant:${turnId}` : itemId);
           assistantTimestamp = Math.max(assistantTimestamp, timestamp);
@@ -1709,6 +1922,25 @@ export class CodexProvider implements AIProvider {
     messageId: string,
     itemId: string,
   ): Record<string, unknown> {
+    if (type !== "commandexecution" && this.isActivityItemType(this.normalizedItemType(type))) {
+      const activityKind = this.normalizedItemType(type);
+      const activityOutput = itemObject.output ?? itemObject.result ?? itemObject.contentItems ?? itemObject.results;
+      const activityText = this.activityText(activityKind, itemObject);
+      return {
+        id: `${messageId}:activity:${itemId}`,
+        type: "activity",
+        activityKind,
+        state: ["failed", "error", "declined", "cancelled"].includes(this.readString(itemObject.status)?.toLowerCase() ?? "")
+          ? "error"
+          : "completed",
+        ...(activityText ? { text: activityText } : {}),
+        input: itemObject.arguments ?? itemObject,
+        ...(activityOutput !== undefined ? { output: activityOutput } : {}),
+        sessionID: threadId,
+        messageID: messageId,
+      };
+    }
+
     if (type === "filechange" || type === "diff" || this.isFileChangeStructuredItem(type, itemObject)) {
       const output = this.decodeFileLikeItemText(itemObject) ?? this.describeCompletedItemOutput(itemObject, itemObject, type) ?? "File changes";
       const patch = this.extractCanonicalPatch(itemObject, itemObject);
@@ -1911,6 +2143,21 @@ export class CodexProvider implements AIProvider {
     return joined || this.readString(itemObject.text) || this.readString(itemObject.message) || "";
   }
 
+  private async callWithTurnInput(
+    method: "turn/start" | "turn/steer",
+    params: Record<string, unknown>,
+    text: string,
+    files: FileAttachment[],
+    skills: Record<string, unknown>[] = [],
+  ): Promise<void> {
+    try {
+      await this.call(method, { ...params, input: [...this.makeTurnInputPayload(text, files, "url"), ...skills] });
+    } catch (error) {
+      if (!files.length || !this.shouldRetryWithImageURLField(error)) throw error;
+      await this.call(method, { ...params, input: [...this.makeTurnInputPayload(text, files, "image_url"), ...skills] });
+    }
+  }
+
   private makeTurnInputPayload(text: string, files: FileAttachment[], imageUrlKey: "url" | "image_url"): Array<Record<string, unknown>> {
     const items: Array<Record<string, unknown>> = [];
 
@@ -1931,7 +2178,7 @@ export class CodexProvider implements AIProvider {
     return items;
   }
 
-  private shouldRetryTurnStartWithImageURLField(error: unknown): boolean {
+  private shouldRetryWithImageURLField(error: unknown): boolean {
     const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
     if (!message.includes("image_url")) {
       return false;

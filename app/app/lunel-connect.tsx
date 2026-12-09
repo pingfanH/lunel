@@ -2,6 +2,7 @@ import { useTheme } from "@/contexts/ThemeContext";
 import Toast from "@/components/Toast";
 import InfoSheet from "@/components/InfoSheet";
 import InputModal from "@/components/InputModal";
+import { parsePocketPairing } from "@/lib/pocket-api";
 import { StatusBar } from "expo-status-bar";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Haptics from "expo-haptics";
@@ -81,6 +82,7 @@ const LunelConnect = () => {
   const insets = useSafeAreaInsets();
   const {
     connect,
+    connectPocket,
     status,
     capabilities,
   } = useConnection();
@@ -88,7 +90,6 @@ const LunelConnect = () => {
   const [manualCode, setManualCode] = useState("");
   const [hasRequestedPermission, setHasRequestedPermission] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [toastVisible, setToastVisible] = useState(false);
   const [toastMessage, setToastMessage] = useState("");
   const [isFocused, setIsFocused] = useState(false);
@@ -118,6 +119,7 @@ const LunelConnect = () => {
   }));
 
   const hasActiveConnectAttemptRef = useRef(false);
+  const lastScan = useRef<{ data: string; time: number } | null>(null);
   const { width } = useWindowDimensions();
   const isTablet = width >= TABLET_BREAKPOINT;
   const cornerBeat = useRef(new Animated.Value(0)).current;
@@ -247,8 +249,10 @@ const LunelConnect = () => {
 
   const handleBarCodeScanned = ({ data }: { data: string }) => {
     if (isConnecting || hasActiveConnectAttemptRef.current) return;
-    setManualCode(data);
-    handleConnectWithCode(data);
+    const now = Date.now();
+    if (lastScan.current?.data === data && now - lastScan.current.time < 5000) return;
+    lastScan.current = { data, time: now };
+    void handleConnectWithCode(data);
   };
 
   const handleConnectWithCode = async (code: string) => {
@@ -260,16 +264,19 @@ const LunelConnect = () => {
     }
     hasActiveConnectAttemptRef.current = true;
     setIsConnecting(true);
-    setError(null);
+    const isPocket = /^lunel:\/\/pocket-connect(?=[/?#]|$)/i.test(trimmedCode);
     try {
-      await connect(trimmedCode);
-      hasActiveConnectAttemptRef.current = false;
+      const pairing = parsePocketPairing(trimmedCode);
+      if (pairing) await connectPocket(pairing.address, pairing.code);
+      else {
+        setManualCode(trimmedCode);
+        await connect(trimmedCode);
+      }
     } catch (err) {
-      hasActiveConnectAttemptRef.current = false;
-      setError(err instanceof Error ? err.message : t('lunelConnect.errorConnectionFailed'));
-      setToastMessage(t('lunelConnect.errorGeneric'));
+      setToastMessage(isPocket && err instanceof Error ? err.message : t('lunelConnect.errorGeneric'));
       setToastVisible(true);
     } finally {
+      hasActiveConnectAttemptRef.current = false;
       setIsConnecting(false);
     }
   };
