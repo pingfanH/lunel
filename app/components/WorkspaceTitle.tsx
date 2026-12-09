@@ -27,7 +27,7 @@ export function useWorkspaceTitleTool() {
 
 type TitleTab = { id: string; title: string };
 
-export function WorkspaceTitle({ title, children, style, tabs, activeTabId, onTabPress, onTabClose, onPress }: {
+export function WorkspaceTitle({ title, children, style, tabs, activeTabId, onTabPress, onTabClose }: {
   title: string;
   children: ReactNode;
   style?: StyleProp<ViewStyle>;
@@ -35,8 +35,6 @@ export function WorkspaceTitle({ title, children, style, tabs, activeTabId, onTa
   activeTabId?: string;
   onTabPress?: (id: string) => void;
   onTabClose?: (id: string) => void;
-  /** Replaces the default tool menu action for this workspace title. */
-  onPress?: () => void;
 }) {
   const { t } = useTranslation();
   const { colors, fonts } = useTheme();
@@ -45,11 +43,7 @@ export function WorkspaceTitle({ title, children, style, tabs, activeTabId, onTa
   const tool = useWorkspaceTitleTool();
   const [menuOpen, setMenuOpen] = useState(false);
 
-  if (!tool) {
-    return onPress
-      ? <Pressable accessibilityRole="button" onPress={onPress} style={style}>{children}</Pressable>
-      : <View style={style}>{children}</View>;
-  }
+  if (!tool) return <View style={style}>{children}</View>;
 
   const select = (id: string) => {
     setMenuOpen(false);
@@ -71,9 +65,8 @@ export function WorkspaceTitle({ title, children, style, tabs, activeTabId, onTa
   return (
     <>
       <GestureDetector gesture={swipe}>
-        <Pressable style={style} onPress={() => onPress ? onPress() : setMenuOpen(true)}
-          accessibilityRole="button" accessibilityLabel={title}
-          accessibilityHint={onPress ? t("conversationSwitcher.description") : t("workspace.switchTools")}>
+        <Pressable style={style} onPress={() => setMenuOpen(true)}
+          accessibilityRole="button" accessibilityLabel={title} accessibilityHint={t("workspace.switchTools")}>
           {children}
         </Pressable>
       </GestureDetector>

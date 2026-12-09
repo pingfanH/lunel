@@ -9,6 +9,7 @@ import { gPI } from "@/plugins";
 import { usePlugins } from "@/plugins/context";
 import InfoSheet from "@/components/InfoSheet";
 import InputModal from "@/components/InputModal";
+import ConversationSwitcherSheet from "@/components/ConversationSwitcherSheet";
 import { DrawerContentComponentProps, useDrawerStatus } from "@react-navigation/drawer";
 import * as Haptics from "expo-haptics";
 import { useTranslation } from "react-i18next";
@@ -206,6 +207,7 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
   const [loadedEditorDirs, setLoadedEditorDirs] = useState<Set<string>>(new Set());
   const [loadingEditorDirs, setLoadingEditorDirs] = useState<Set<string>>(new Set());
   const [editorTreeError, setEditorTreeError] = useState<string | null>(null);
+  const [conversationSwitcherVisible, setConversationSwitcherVisible] = useState(false);
   const [selectedSessionAction, setSelectedSessionAction] = useState<SessionItem | null>(null);
   const [renameSessionTarget, setRenameSessionTarget] = useState<SessionItem | null>(null);
   const [pendingRenameSessionTarget, setPendingRenameSessionTarget] = useState<SessionItem | null>(null);
@@ -476,6 +478,11 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
       placement="drawer"
       openTab={openTab}
       setActiveTab={setActiveTab}
+      onPressPlugin={(pluginId) => {
+        if (pluginId !== "ai") return false;
+        setConversationSwitcherVisible(true);
+        return true;
+      }}
       onNavigate={() => {
         setDrawerContentVariant("default");
         props.navigation.closeDrawer();
@@ -728,6 +735,10 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg.base }}>
+      <ConversationSwitcherSheet
+        visible={conversationSwitcherVisible}
+        onClose={() => setConversationSwitcherVisible(false)}
+      />
       <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
 
         {!shouldHideSearchAndSessions ? (

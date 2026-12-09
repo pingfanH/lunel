@@ -37,6 +37,8 @@ interface PluginBottomBarProps {
   setActiveTab: (instanceId: string) => void;
   placement?: "bottom" | "drawer";
   onNavigate?: () => void;
+  /** Return true when the caller handled this tool press. */
+  onPressPlugin?: (pluginId: string) => boolean;
 }
 
 interface BottomBarState {
@@ -119,6 +121,7 @@ export default function PluginBottomBar({
   setActiveTab,
   placement = "bottom",
   onNavigate,
+  onPressPlugin,
 }: PluginBottomBarProps) {
   const { colors, fonts } = useTheme();
   const { t } = useTranslation();
@@ -192,6 +195,7 @@ export default function PluginBottomBar({
   }, []);
 
   const handlePress = useCallback((pluginId: string) => {
+    if (onPressPlugin?.(pluginId)) return;
     if (inDrawer && (pluginId === "browser" || pluginId === "editor")) {
       showAllToolRecords(pluginId);
       onNavigate?.();
@@ -218,7 +222,7 @@ export default function PluginBottomBar({
       openTab(pluginId);
     }
     onNavigate?.();
-  }, [inDrawer, openTab, openTabsModal, setActiveTab, showAllToolRecords, onNavigate]);
+  }, [inDrawer, openTab, openTabsModal, setActiveTab, showAllToolRecords, onNavigate, onPressPlugin]);
 
   const { openTabs, activeTabId } = stateRef.current;
   const activePluginId = openTabs.find((t) => t.id === activeTabId)?.pluginId ?? "";

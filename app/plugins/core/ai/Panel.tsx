@@ -1,6 +1,5 @@
 import Header, { BaseTab, useHeaderHeight } from "@/components/Header";
 import ChatSkinHeader from "@/components/ChatSkinHeader";
-import ConversationSwitcherSheet from "@/components/ConversationSwitcherSheet";
 import { useTranslation } from "react-i18next";
 import i18n from "@/lib/i18n";
 import InfoSheet from "@/components/InfoSheet";
@@ -2913,7 +2912,6 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     }
   }, [isActive, isDrawerOpen, isChatSkin]);
   const [backendPickerVisible, setBackendPickerVisible] = useState(false);
-  const [conversationSwitcherVisible, setConversationSwitcherVisible] = useState(false);
   const [inputHeight, setInputHeight] = useState(52);
   const [composerHeight, setComposerHeight] = useState(104);
   const [isVoiceMode, setIsVoiceMode] = useState(false);
@@ -5812,17 +5810,11 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         </View>
       </InfoSheet>
 
-      <ConversationSwitcherSheet
-        visible={conversationSwitcherVisible}
-        onClose={() => setConversationSwitcherVisible(false)}
-      />
-
       {isChatSkin ? (
         <ChatSkinHeader
           backend={formatBackendSessionTitle(activeBackend)}
           title={activeTab?.sessionId ? activeTab.title : undefined}
           onNewChat={createNewTab}
-          onTitlePress={() => setConversationSwitcherVisible(true)}
           menu={headerMenu}
         />
       ) : (
@@ -5836,7 +5828,6 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
           }
           colors={colors}
           showBottomBorder={tabs.length > 0}
-          onTitlePress={() => setConversationSwitcherVisible(true)}
           rightAccessory={headerMenu}
         />
       )}
