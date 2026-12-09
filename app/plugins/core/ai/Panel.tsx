@@ -3126,7 +3126,10 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     ];
   }, [activeBackend, selectedModelInfo]);
   const needsApiKey = needsApiKeyByBackend[activeBackend] || false;
-  const isActiveSessionLoading = !!activeSessionId && loadingSessionId === activeSessionId && !messagesMap[activeSessionId];
+  const isActiveSessionLoading =
+    !!activeSessionId &&
+    loadingSessionId === activeSessionId &&
+    messagesMap[activeSessionId] === undefined;
   const composerBottomOffset = composerHeight;
 
   useEffect(() => {
@@ -4397,37 +4400,39 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     })();
   };
 
-  const handleTabPress = useCallback(async (tabId: string) => {
+  const handleTabPress = useCallback((tabId: string) => {
     setPendingBackend(null);
     setActiveTabId(tabId);
     const tab = tabs.find((t) => t.id === tabId);
-    if (tab?.sessionId) {
-      try {
-        // Opening a cached tab used to skip the network entirely.  A desktop
-        // turn can have changed since that cache was filled, so always pull
-        // the latest page while retaining the cached messages on screen.
-        if (!messagesMap[tab.sessionId]) setLoadingSessionId(tab.sessionId);
-        pocketRefreshFailuresRef.current[tab.sessionId] = 0;
-        await refreshSessionMessagesRef.current(tab.sessionId, tab.backend, false, true);
-      } catch (err) {
+    const sessionId = tab?.sessionId;
+    if (!sessionId) return;
+    if (messagesMap[sessionId] !== undefined) return;
+
+    // A tab switch is local. Only the first visit to a session without a
+    // history snapshot needs a request; active-session polling owns updates
+    // after that. Own the loading state here so a queued background refresh
+    // cannot leave this session stuck on the skeleton.
+    setLoadingSessionId(sessionId);
+    pocketRefreshFailuresRef.current[sessionId] = 0;
+    void refreshSessionMessagesRef.current(sessionId, tab.backend, false, true)
+      .catch((err) => {
         const message = err instanceof Error ? err.message : String(err ?? "");
-        if (/session not found/i.test(message) || /NotFoundError/i.test(message)) {
-          setSessionTabs((prev) => prev.filter((t) => !(t.sessionId === tab.sessionId && t.backend === tab.backend)));
-          setMessagesMap((prev) => {
-            const next = { ...prev };
-            delete next[tab.sessionId!];
-            return next;
-          });
-          setErrorMessages((prev) => {
-            const next = { ...prev };
-            delete next[tab.sessionId!];
-            return next;
-          });
-        }
-      } finally {
-        setLoadingSessionId((prev) => (prev === tab.sessionId ? null : prev));
-      }
-    }
+        if (!/session not found/i.test(message) && !/NotFoundError/i.test(message)) return;
+        setSessionTabs((prev) => prev.filter((t) => !(t.sessionId === sessionId && t.backend === tab.backend)));
+        setMessagesMap((prev) => {
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+        setErrorMessages((prev) => {
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+      })
+      .finally(() => {
+        setLoadingSessionId((prev) => (prev === sessionId ? null : prev));
+      });
   }, [tabs, messagesMap]);
 
   const clearReconnectTransientAiState = useCallback((sessionId?: string, preserveStatusState = false) => {
@@ -5603,7 +5608,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         id: t.id,
         title: t.title,
         backend: t.backend,
-        status: sessionStatuses[t.sessionId!] ?? "completed",
+        status: sessionStatuses[t.sessionId!],
         connectionId: activeConnectionId ?? undefined,
         connectionLabel: activeConnectionId
           ? (pocketServer

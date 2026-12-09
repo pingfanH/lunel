@@ -1,6 +1,6 @@
 import { useTheme } from "@/contexts/ThemeContext";
 import Header, { useHeaderHeight } from "@/components/Header";
-import { ChevronRight, LucideIcon, Palette, Type, Code, Sparkles, MoonStar, Shell, Globe } from "lucide-react-native";
+import { ChevronRight, LucideIcon, Palette, Type, Code, Sparkles, MoonStar, Shell, Globe, Laptop } from "lucide-react-native";
 import { useRouter } from "expo-router";
 import { useTranslation } from "react-i18next";
 
@@ -96,6 +96,12 @@ export default function SettingsPage() {
             icon={Shell}
             label={t('settings.brainrot')}
             onPress={() => router.push("/settings/brainrot")}
+          />
+          <View style={[styles.divider, { backgroundColor: colors.border.tertiary }]} />
+          <SettingsRow
+            icon={Laptop}
+            label={t('settings.computerControl')}
+            onPress={() => router.push("/settings/computer-control")}
           />
         </View>
 

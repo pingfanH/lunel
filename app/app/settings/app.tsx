@@ -8,7 +8,7 @@ import Header, { useHeaderHeight } from "@/components/Header";
 import InputModal from "@/components/InputModal";
 import { Stack, useFocusEffect, useRouter } from "expo-router";
 import { useTranslation } from "react-i18next";
-import Ionicons from "@expo/vector-icons/Ionicons";
+import { typography } from "@/constants/themes";
 
 import React, { useCallback, useState } from "react";
 import {
@@ -152,10 +152,7 @@ export default function AppSettingsPage() {
         </Text>
         <View style={[styles.section, { backgroundColor: colors.bg.raised, borderRadius: 10 }]}>
           <View style={[styles.connectionCurrent, { paddingHorizontal: spacing[3], paddingVertical: spacing[3] }]}>
-            <View style={[styles.connectionIcon, { backgroundColor: colors.bg.base }]}>
-              <Ionicons name="server-outline" size={19} color={colors.accent.default} />
-            </View>
-            <View style={styles.connectionCopy}>
+            <View style={[styles.connectionCopy, { flex: 1 }]}>
               <Text style={[styles.rowLabel, { color: colors.fg.default, fontFamily: fonts.sans.medium, fontSize: typography.body }]}>
                 {t('settingsApp.currentConnection')}
               </Text>
@@ -195,7 +192,7 @@ export default function AppSettingsPage() {
                     onPress={() => void switchConnection(session)}
                     style={styles.connectionSwitch}
                   >
-                    <View style={styles.connectionCopy}>
+                    <View style={[styles.connectionCopy, { flex: 1 }]}>
                       <Text numberOfLines={1} style={[styles.rowLabel, { color: colors.fg.default, fontFamily: fonts.sans.medium, fontSize: typography.body }]}>
                         {pocketConnectionLabel({ origin: session.pocketOrigin || session.hostname, root: session.root })}
                       </Text>
@@ -209,11 +206,15 @@ export default function AppSettingsPage() {
                       ) : null}
                     </View>
                     {busy ? (
-                      <Ionicons name="ellipsis-horizontal" size={19} color={colors.fg.subtle} />
+                      <Text style={[styles.connectionAction, { color: colors.fg.subtle, fontFamily: fonts.sans.regular }]}>…</Text>
                     ) : active ? (
-                      <Ionicons name="checkmark" size={20} color={colors.accent.default} />
+                      <Text style={[styles.connectionAction, { color: colors.accent.default, fontFamily: fonts.sans.medium }]}>
+                        {t('common.current')}
+                      </Text>
                     ) : (
-                      <Ionicons name="swap-horizontal-outline" size={19} color={colors.fg.subtle} />
+                      <Text style={[styles.connectionAction, { color: colors.fg.subtle, fontFamily: fonts.sans.regular }]}>
+                        {t('common.switch')}
+                      </Text>
                     )}
                   </TouchableOpacity>
                   <TouchableOpacity
@@ -223,7 +224,9 @@ export default function AppSettingsPage() {
                     onPress={() => removeConnection(session)}
                     style={styles.removeButton}
                   >
-                    <Ionicons name="trash-outline" size={17} color={colors.git.deleted} />
+                    <Text style={[{ color: colors.git.deleted, fontFamily: fonts.sans.regular, fontSize: typography.caption }]}>
+                      {t('common.delete')}
+                    </Text>
                   </TouchableOpacity>
                 </View>
                 {connectionError && active ? (
@@ -241,10 +244,7 @@ export default function AppSettingsPage() {
             onPress={() => setAddOpen(true)}
             style={[styles.addConnectionRow, { paddingHorizontal: spacing[3], paddingVertical: spacing[3] }]}
           >
-            <View style={[styles.connectionIcon, { backgroundColor: colors.bg.base }]}>
-              <Ionicons name="add" size={21} color={colors.accent.default} />
-            </View>
-            <View style={styles.connectionCopy}>
+            <View style={[styles.connectionCopy, { flex: 1 }]}>
               <Text style={[styles.rowLabel, { color: colors.fg.default, fontFamily: fonts.sans.medium, fontSize: typography.body }]}>
                 {t('settingsApp.addConnection')}
               </Text>
@@ -252,7 +252,9 @@ export default function AppSettingsPage() {
                 {t('settingsApp.addConnectionDesc')}
               </Text>
             </View>
-            <Ionicons name="chevron-forward" size={18} color={colors.fg.subtle} />
+            <Text style={[styles.connectionAction, { color: colors.accent.default, fontFamily: fonts.sans.medium }]}>
+              {t('common.add')}
+            </Text>
           </TouchableOpacity>
         </View>
 
@@ -370,9 +372,7 @@ const styles = StyleSheet.create({
     marginLeft: 16,
   },
   connectionCurrent: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
+    alignItems: 'flex-start',
   },
   connectionRow: {
     flexDirection: 'row',
@@ -384,14 +384,7 @@ const styles = StyleSheet.create({
     minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-  },
-  connectionIcon: {
-    width: 34,
-    height: 34,
-    borderRadius: 9,
-    alignItems: 'center',
-    justifyContent: 'center',
+    gap: 12,
   },
   connectionCopy: {
     flex: 1,
@@ -400,6 +393,10 @@ const styles = StyleSheet.create({
   connectionState: {
     marginTop: 3,
     fontSize: 11,
+  },
+  connectionAction: {
+    flexShrink: 0,
+    fontSize: typography.caption,
   },
   connectionEmpty: {
     paddingHorizontal: 16,
