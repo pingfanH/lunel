@@ -267,6 +267,12 @@ EXPO_PUBLIC_POCKET_URL="http://192.168.1.10:9444" npx expo run:android
 Android's cleartext policy accepts the private IPv4 addresses enforced by the
 pairing parser. Prefer HTTPS for any non-private address.
 
+After pairing with Pocket, tap **New chat** to choose a working folder on the
+connected computer. You can use the default directory, pick a recent folder,
+browse the host workspace, or enter an absolute path on the host. Tap the folder
+above the draft to change it before sending. The first message creates the
+session in that folder, and the sidebar groups sessions by connection and folder.
+
 For a release APK:
 
 ```bash

@@ -51,6 +51,7 @@ export function pocketThreadSession(thread: PocketThread): AISession {
     id: thread.id,
     title: threadName(thread),
     backend: 'codex',
+    cwd: thread.cwd,
     model: thread.model,
     reasoningEffort: thread.reasoningEffort,
     time: { created: updated, updated },

@@ -27,6 +27,7 @@ import React, {
 export interface SessionItem {
   id: string;
   title: string;
+  cwd?: string;
   backend?: string;
   /** Last known turn state, retained while switching tabs and reconnecting. */
   status?: "running" | "completed" | "error";

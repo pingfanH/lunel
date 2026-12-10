@@ -167,6 +167,7 @@
     "sessionStatusError": "错误",
     "manageConnections": "管理连接和会话",
     "allConnections": "所有连接",
+    "unknownSessionFolder": "未知文件夹",
     "connectionSessions": "选择主机后只显示该主机的会话",
     "connectionUnavailable": "此连接暂时不可用",
     "connectionExpired": "配对已过期，请在设置中重新连接。"
@@ -371,6 +372,16 @@
     "pocketFullAccessConfirm": "完全访问允许 Codex 在沙箱外执行命令，无需审批。此操作会更改当前会话的权限。",
     "permissionFullAccess": "完全访问",
     "newSessionTitle": "新会话",
+    "sessionFolder": {
+      "title": "选择工作文件夹",
+      "path": "输入连接电脑上的绝对路径",
+      "defaultDirectory": "使用默认目录",
+      "choose": "使用此文件夹",
+      "browse": "浏览工作区",
+      "recent": "最近使用的文件夹",
+      "parent": "上一级文件夹",
+      "browseError": "无法打开此文件夹，也可以直接输入路径。"
+    },
     "newSessionDesc": "选择 AI 后端以开始新会话",
     "codexDesc": "OpenAI Codex CLI",
     "opencodeDesc": "开源 AI 编程助手",

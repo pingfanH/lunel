@@ -42,10 +42,22 @@ export function useAI(events?: AIEvents) {
   }, [sendControl]);
 
   // Session management
-  const createSession = useCallback(async (title?: string, backend: AiBackend = 'opencode'): Promise<AISession> => {
-    const response = await sendControl('ai', 'createSession', { title, backend });
+  const createSession = useCallback(async (title?: string, backend: AiBackend = 'opencode', cwd?: string): Promise<AISession> => {
+    const response = await sendControl('ai', 'createSession', { title, backend, ...(cwd !== undefined && { cwd }) });
     if (!response.ok) throw new Error(response.error?.message || 'Failed to create session');
     return { ...(response.payload.session as AISession), backend };
+  }, [sendControl]);
+
+  const listSessionDirectories = useCallback(async () => {
+    const response = await sendControl('ai', 'sessionDirectories');
+    if (!response.ok) throw new Error(response.error?.message || 'Failed to load directories');
+    return response.payload as { directories: string[]; currentDirectory: string };
+  }, [sendControl]);
+
+  const listSessionWorkspaceFolders = useCallback(async (path: string) => {
+    const response = await sendControl('ai', 'sessionWorkspaceFolders', { path });
+    if (!response.ok) throw new Error(response.error?.message || 'Failed to load workspace folders');
+    return response.payload as { rootDir: string; folders: string[] };
   }, [sendControl]);
 
   const listSessions = useCallback(async (): Promise<AISession[]> => {
@@ -200,6 +212,8 @@ export function useAI(events?: AIEvents) {
     isConnected,
     getBackends,
     createSession,
+    listSessionDirectories,
+    listSessionWorkspaceFolders,
     listSessions,
     getSession,
     deleteSession,

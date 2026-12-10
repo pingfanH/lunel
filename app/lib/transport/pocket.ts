@@ -1,24 +1,12 @@
 import { randomUUID } from 'expo-crypto';
 import type { Message, Response } from '@/contexts/ConnectionContext';
 import type { AIFileAttachment, AIMessage, AIPart, AIQuestion, AIProvider, AISession, CodexPromptOptions, CodexSkill, ModelRef } from '@/plugins/core/ai/types';
+import { pocketThreadSession as asSession } from '../pocket-connections';
 import {
-  activeTurn, PocketError, pocketError, pocketImage, pocketRequest, threadName, threadPath, uncertainWrite,
+  activeTurn, PocketError, pocketError, pocketImage, pocketRequest, threadPath, uncertainWrite,
   type PocketCreation, type PocketEntry, type PocketHistory, type PocketModel, type PocketSession, type PocketSubmission, type PocketTurnOptions,
   type PocketThread, type PocketThreads,
 } from '../pocket-api';
-
-function asSession(thread: PocketThread): AISession {
-  const time = thread.recencyAt ?? thread.updatedAt ?? 0;
-  const updated = time < 1e12 ? time * 1000 : time;
-  return {
-    id: thread.id,
-    title: threadName(thread),
-    backend: 'codex',
-    model: thread.model,
-    reasoningEffort: thread.reasoningEffort,
-    time: { created: updated, updated },
-  };
-}
 
 function activityState(item: Record<string, unknown>): AIPart["state"] {
   const status = String(item.status ?? "").toLowerCase();
@@ -211,7 +199,10 @@ export class PocketTransport {
   private readonly transcripts = new Map<string, CachedHistory>();
   private readonly reading = new Map<string, Promise<CachedHistory>>();
   private readonly submissions = new Map<string, PendingSubmission>();
-  private creation?: { clientRequestId: string; directory: string; text: string };
+  private readonly creations = new Map<string, {
+    input: { clientRequestId: string; directory: string; text: string };
+    request?: Promise<AISession>;
+  }>();
   private selectedDirectory?: string;
   private workspaceThreadId?: string;
   private terminalTimer?: ReturnType<typeof setTimeout>;
@@ -334,7 +325,19 @@ export class PocketTransport {
       case 'providers': return input.backend === 'codex' ? this.providers() : { providers: [], default: {} };
       case 'listSessions': return { sessions: await this.list() };
       case 'getSession': return { session: asSession((await this.history(id)).head.thread) };
-      case 'createSession': return { session: await this.create() };
+      case 'createSession': return { session: await this.create(typeof input.cwd === 'string' ? input.cwd : undefined) };
+      case 'sessionDirectories': {
+        const { directories } = await this.request<{ directories: string[] }>('new-session/options');
+        return { directories, currentDirectory: this.selectedDirectory ?? this.defaultDirectory };
+      }
+      case 'sessionWorkspaceFolders': {
+        // A new conversation starts from the host workspace, without a thread binding.
+        const [{ rootDir }, { entries }] = await Promise.all([
+          this.workspace<{ rootDir: string }>('workspace', 'info', {}, null),
+          this.workspace<{ entries: { name: string; type: string }[] }>('fs', 'ls', { path: input.path ?? '.' }, null),
+        ]);
+        return { rootDir, folders: entries.filter(entry => entry.type === 'directory').map(entry => entry.name) };
+      }
       case 'getMessages': {
         const history = await this.history(id);
         this.publishQuestion(id, history.head);
@@ -499,7 +502,7 @@ export class PocketTransport {
     const head = await this.request<PocketHistory>(path);
     const previous = this.threads.get(id);
     this.threads.set(id, { ...head.thread, loaded: true });
-    if (head.thread.model !== previous?.model || head.thread.reasoningEffort !== previous?.reasoningEffort) {
+    if (head.thread.model !== previous?.model || head.thread.reasoningEffort !== previous?.reasoningEffort || head.thread.cwd !== previous?.cwd) {
       this.emit({ v: 1, id, ns: 'ai', action: 'event', payload: {
         type: 'session.updated', backend: 'codex', properties: { info: asSession(head.thread) },
       } });
@@ -520,24 +523,31 @@ export class PocketTransport {
     return current;
   }
 
-  private async create() {
-    const input = this.creation ?? {
-      clientRequestId: randomUUID(),
-      directory: this.selectedDirectory ?? this.defaultDirectory,
-      text: '',
+  private create(cwd?: string): Promise<AISession> {
+    const directory = cwd ?? this.selectedDirectory ?? this.defaultDirectory;
+    const pending = this.creations.get(directory);
+    if (pending?.request) return pending.request;
+    const creation = pending ?? {
+      input: { clientRequestId: randomUUID(), directory, text: '' },
     };
-    const check = Boolean(this.creation);
-    this.creation = input;
+    this.creations.set(directory, creation);
+    creation.request = this.finishCreation(creation.input, !!pending).finally(() => {
+      delete creation.request;
+    });
+    return creation.request;
+  }
+
+  private async finishCreation(input: { clientRequestId: string; directory: string; text: string }, check: boolean) {
     let result: PocketCreation;
     try {
       result = check
         ? await this.request<PocketCreation>('new-session/' + input.clientRequestId)
         : await this.request<PocketCreation>('new-session', input);
     } catch (error) {
-      if (!check && !uncertainWrite(error)) this.creation = undefined;
+      if (!check && !uncertainWrite(error)) this.creations.delete(input.directory);
       throw error;
     }
-    if (result.state === 'failed' || result.thread) this.creation = undefined;
+    if (result.state === 'failed' || result.thread) this.creations.delete(input.directory);
     if (!result.thread) throw new Error(result.message || '新会话创建结果待确认。');
     this.threads.set(result.thread.id, { ...result.thread, loaded: true });
     return asSession(result.thread);

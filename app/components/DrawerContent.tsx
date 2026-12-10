@@ -93,6 +93,16 @@ const HIDE_SIDEBAR_SESSION_PLUGIN_IDS = new Set([
 
 const SESSIONS_LIMIT = 5;
 
+function sessionsByFolder(sessions: SessionItem[]) {
+  const folders = new Map<string | undefined, SessionItem[]>();
+  for (const session of sessions) {
+    const siblings = folders.get(session.cwd);
+    if (siblings) siblings.push(session);
+    else folders.set(session.cwd, [session]);
+  }
+  return folders;
+}
+
 type EditorTreeNode = {
   name: string;
   path: string;
@@ -213,6 +223,7 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
   const [searchFocused, setSearchFocused] = useState(false);
   const [expandedBackends, setExpandedBackends] = useState<Set<string>>(new Set());
   const [loadingBackends, setLoadingBackends] = useState<Set<string>>(new Set());
+  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
   const [editorTree, setEditorTree] = useState<EditorTreeNode[]>([]);
   const [expandedEditorDirs, setExpandedEditorDirs] = useState<Set<string>>(new Set());
   const [loadedEditorDirs, setLoadedEditorDirs] = useState<Set<string>>(new Set());
@@ -280,14 +291,15 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
   const sessions = reg?.sessions ?? [];
   const activeSessionId = reg?.activeSessionId ?? null;
 
-  const filteredSessions = [...sessions].reverse().filter((s) =>
-    s.title.toLowerCase().includes(search.toLowerCase())
-  );
+  const searchTerm = search.trim().toLowerCase();
+  const matchesSearch = (session: SessionItem) => session.title.toLowerCase().includes(searchTerm) ||
+    Boolean(session.cwd?.toLowerCase().includes(searchTerm));
+  const filteredSessions = [...sessions].reverse().filter(matchesSearch);
 
   // Group sessions by backend for AI plugin; flat list for other plugins
   const isAiPlugin = effectivePluginId === 'ai';
   type SessionGroup = { key: string; label: string; sessions: SessionItem[] };
-  // Pocket sessions are rendered from their host's directory group below.
+  // Pocket sessions are rendered from their connection's group below.
   // Excluding their registry copy here prevents the active thread from
   // appearing once under "Codex" and again under the host name.
   const localSessions = selectedConnectionId
@@ -311,19 +323,19 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
           // overlay its current title and turn status on the directory item.
           const registered = connection.id === activeConnectionId
             ? new Map(
-                filteredSessions
+                sessions
                   .filter((session) => session.connectionId === connection.id && !!session.sessionId)
                   .map((session) => [session.sessionId!, session] as const),
               )
             : null;
           const remote = (connectionSessions[connection.id] || [])
-            .filter((session) => session.title.toLowerCase().includes(search.toLowerCase()))
             .map((session) => {
               const live = registered?.get(session.sessionId!);
               if (!live) return session;
               return {
                 ...session,
                 title: live.title || session.title,
+                cwd: live.cwd || session.cwd,
                 // The server list is the source of truth for every host,
                 // including unopened threads.  Local events only need to
                 // override it while a turn is active or has failed.
@@ -341,8 +353,9 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
             }
             remote.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
           }
-          if (remote.length > 0) {
-            groups.push({ key: `pocket:${connection.id}`, label: connection.label, sessions: remote });
+          const matching = remote.filter(matchesSearch);
+          if (matching.length > 0) {
+            groups.push({ key: `pocket:${connection.id}`, label: connection.label, sessions: matching });
           }
         }
         return groups;
@@ -396,6 +409,7 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
             connectionId: connection.id,
             connectionLabel: connection.label,
             title: session.title,
+            cwd: session.cwd,
             backend: 'codex',
             status: pocketSessionStatus(thread),
             updatedAt: session.time?.updated ?? 0,
@@ -832,16 +846,43 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
               {group.label}
             </Text>
           ) : null}
-          {(() => {
-            const isExpanded = expandedBackends.has(group.key);
-            const isLoading = loadingBackends.has(group.key);
-            const limited = isAiPlugin && !isExpanded && !search
-              ? group.sessions.slice(0, SESSIONS_LIMIT)
-              : group.sessions;
-            const hasMore = isAiPlugin && !isExpanded && !search && group.sessions.length > SESSIONS_LIMIT;
+          {[...(isAiPlugin ? sessionsByFolder(group.sessions) : new Map([[undefined, group.sessions]]))].map(([cwd, folderSessions]) => {
+            const folderKey = JSON.stringify([group.key, cwd]);
+            const folderOpen = Boolean(searchTerm) || !collapsedFolders.has(folderKey);
+            const isExpanded = expandedBackends.has(folderKey);
+            const isLoading = loadingBackends.has(folderKey);
+            const hasMore = isAiPlugin && !isExpanded && !searchTerm && folderSessions.length > SESSIONS_LIMIT;
+            const limited = hasMore ? folderSessions.slice(0, SESSIONS_LIMIT) : folderSessions;
+            const folderLabel = cwd || t('drawer.unknownSessionFolder');
             return (
-              <>
-                {limited.map((item) => {
+              <View key={folderKey} style={styles.sessionGroup}>
+                {isAiPlugin && (
+                  <TouchableOpacity
+                    accessibilityRole="button"
+                    accessibilityLabel={folderLabel}
+                    accessibilityState={{ expanded: folderOpen }}
+                    activeOpacity={0.7}
+                    onPress={() => setCollapsedFolders(prev => {
+                      const next = new Set(prev);
+                      if (next.has(folderKey)) next.delete(folderKey);
+                      else next.add(folderKey);
+                      return next;
+                    })}
+                    disabled={Boolean(searchTerm)}
+                    style={styles.sessionFolderRow}
+                  >
+                    {folderOpen
+                      ? <FolderOpen size={16} color={colors.fg.muted} />
+                      : <Folder size={16} color={colors.fg.muted} />}
+                    <Text numberOfLines={1} ellipsizeMode="middle" style={{ flex: 1, color: colors.fg.muted, fontFamily: fonts.sans.medium, fontSize: typography.caption }}>
+                      {folderLabel}
+                    </Text>
+                    {folderOpen
+                      ? <ChevronDown size={14} color={colors.fg.muted} />
+                      : <ChevronRight size={14} color={colors.fg.muted} />}
+                  </TouchableOpacity>
+                )}
+                {folderOpen && limited.map((item) => {
                   const isActive = item.connectionId
                     ? item.connectionId === activeConnectionId && item.sessionId === activeSessionId
                     : !selectedConnectionId && item.id === activeSessionId;
@@ -863,7 +904,7 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
                   return (
                     <TouchableOpacity
                       key={item.id}
-                      onPress={() => item.connectionId && item.sessionId
+                      onPress={() => item.connectionId && item.sessionId && pairedConnections.some(connection => connection.id === item.connectionId)
                         ? void handleConnectionSessionPress(item.connectionId, item.sessionId)
                         : handleSessionPress(item.id)}
                       onLongPress={() => setSelectedSessionAction(item)}
@@ -907,7 +948,7 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
                     </TouchableOpacity>
                   );
                 })}
-                {isLoading && (
+                {folderOpen && hasMore && isLoading && (
                   <View style={styles.viewAllRow}>
                     <SpinningLoader color={colors.fg.muted} opacity={0.6} size={14} />
                     <Text style={[styles.viewAllText, { color: colors.fg.muted, fontFamily: fonts.sans.regular, opacity: 0.6 }]}>
@@ -915,21 +956,21 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
                     </Text>
                   </View>
                 )}
-                {hasMore && !isLoading && (
+                {folderOpen && hasMore && !isLoading && (
                   <TouchableOpacity
-                    onPress={() => handleViewAll(group.key)}
+                    onPress={() => handleViewAll(folderKey)}
                     activeOpacity={0.7}
                     style={styles.viewAllRow}
                   >
                     <Text style={[styles.viewAllText, { color: colors.fg.muted, fontFamily: fonts.sans.regular, opacity: 0.6 }]}>
-                      {t('drawer.viewAll', { count: group.sessions.length - SESSIONS_LIMIT })}
+                      {t('drawer.viewAll', { count: folderSessions.length - SESSIONS_LIMIT })}
                     </Text>
                     <ChevronDown size={17} color={colors.fg.muted} strokeWidth={2} style={{ opacity: 0.8 }} />
                   </TouchableOpacity>
                 )}
-              </>
+              </View>
             );
-          })()}
+          })}
         </View>
       ))}
     </>
@@ -1301,6 +1342,13 @@ const styles = StyleSheet.create({
   },
   sessionGroup: {
     gap: 2,
+  },
+  sessionFolderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    minHeight: 40,
+    gap: 8,
   },
   sessionItem: {
     flexDirection: "row",

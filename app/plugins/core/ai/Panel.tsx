@@ -23,12 +23,13 @@ import CodexComposerMenu, { parseCodexCommand, suggestCodexCommands } from "./Co
 import { usePlugins } from "@/plugins/context";
 import { moveToolRecords } from "../../conversationTools";
 import TurnOptionsPopover, { type TurnPermissionOption } from "./TurnOptionsPopover";
+import SessionFolderPicker from "./SessionFolderPicker";
 import ToolCall from "./ToolCall";
 import FileChange from "./FileChange";
 import {
   Sparkle, Sparkles, Check, X, Plus,
   Hammer, Map as MapIcon, Square, AlertTriangle, Key,
-  EllipsisVertical, ChevronDown, LoaderCircle, SquaresSubtract, Search, BookOpen, SlidersHorizontal, Mic, PieChart, File,
+  EllipsisVertical, ChevronDown, LoaderCircle, SquaresSubtract, Search, BookOpen, SlidersHorizontal, Mic, PieChart, File, Folder,
 } from "lucide-react-native";
 import { Canvas, Circle } from "@shopify/react-native-skia";
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -102,6 +103,7 @@ const TEXT_ATTACHMENT_LIMIT = 64 * 1024;
 // Session tab interface
 interface AITab extends BaseTab {
   sessionId?: string;
+  cwd?: string;
   model?: string;
   reasoningEffort?: string;
   backend: "opencode" | "codex";
@@ -274,6 +276,7 @@ function mergeSessionTabs(existingTabs: AITab[], incomingSessions: AISession[]):
       sessionId: session.id,
       backend,
       title: nextTitle,
+      cwd: session.cwd || session.directory || existing?.cwd,
       model: "model" in session ? session.model : existing?.model,
       reasoningEffort: "reasoningEffort" in session ? session.reasoningEffort : existing?.reasoningEffort,
       // Keep local ordering stable for existing tabs. We only move a tab when
@@ -2912,6 +2915,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     }
   }, [isActive, isDrawerOpen, isChatSkin]);
   const [backendPickerVisible, setBackendPickerVisible] = useState(false);
+  const [folderPickerConnection, setFolderPickerConnection] = useState<string | null>(null);
   const [inputHeight, setInputHeight] = useState(52);
   const [composerHeight, setComposerHeight] = useState(104);
   const [isVoiceMode, setIsVoiceMode] = useState(false);
@@ -3049,7 +3053,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   }, [activeSessionId, conversationTitle, draftKey, draftScope, pocketServer, pocketWorkspaceId, setConversationScope, status]);
   useEffect(() => () => setConversationScope(null), [setConversationScope]);
   const drafts = useComposerDrafts();
-  const { text: inputText, attachments: pendingAttachments, taggedFiles, skills: selectedSkills } = getComposerDraft(draftKey);
+  const { text: inputText, cwd: draftDirectory, attachments: pendingAttachments, taggedFiles, skills: selectedSkills } = getComposerDraft(draftKey);
   const changeDraft = useCallback((key: string, update: (draft: ComposerDraft) => ComposerDraft) => {
     void updateComposerDraft(key, update).catch(error => {
       logger.error("ai-panel", "could not save draft", { message: String(error) });
@@ -3304,6 +3308,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
             ...("model" in info && { model: typeof info.model === "string" ? info.model : undefined }),
             ...("reasoningEffort" in info && { reasoningEffort: typeof info.reasoningEffort === "string" ? info.reasoningEffort : undefined }),
           };
+          const cwd = [info.cwd, info.directory].find((path): path is string => typeof path === "string" && !!path);
           if (sessId) {
             setSessionTabs((prev) => {
               const existingIndex = prev.findIndex((t) => t.sessionId === sessId && t.backend === backend);
@@ -3312,6 +3317,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
                 updated[existingIndex] = {
                   ...updated[existingIndex],
                   ...modelSettings,
+                  cwd: cwd ?? updated[existingIndex].cwd,
                   title: title || updated[existingIndex].title,
                 };
                 updated.sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
@@ -3321,6 +3327,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
               return mergeSessionTabs(prev, [{
                 id: sessId,
                 ...modelSettings,
+                cwd,
                 title: title || t('aiPanel.defaultConversationTitle'),
                 backend,
                 time: {
@@ -4268,8 +4275,18 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   }, []);
 
   const createNewTab = () => {
-    if (pocketServer) void createNewTabWithBackend("codex");
+    if (pocketServer) {
+      if (activeConnectionId && status === "connected") setFolderPickerConnection(activeConnectionId);
+    }
     else setBackendPickerVisible(true);
+  };
+
+  const chooseDraftDirectory = (cwd?: string) => {
+    if (!pocketServer || !drafts || submittingPromptRef.current || folderPickerConnection !== activeConnectionId) return;
+    const newDraftKey = JSON.stringify([draftScope, "codex", "new"]);
+    changeDraft(newDraftKey, draft => draft.cwd === cwd ? draft : { ...draft, cwd });
+    setFolderPickerConnection(null);
+    void createNewTabWithBackend("codex");
   };
 
   const createNewTabWithBackend = async (backend: "opencode" | "codex") => {
@@ -4885,7 +4902,8 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
           return;
         case "new":
           clearCommandText();
-          await createNewTabWithBackend("codex");
+          if (pocketServer) createNewTab();
+          else await createNewTabWithBackend("codex");
           return;
         case "plan": {
           const mode = selectedAgent === "plan" ? "default" : "plan";
@@ -4932,7 +4950,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     const ensureSession = async (): Promise<string | null> => {
       if (sessId) return sessId;
       try {
-        const session = await ai.createSession(undefined, messageBackend);
+        const session = await ai.createSession(undefined, messageBackend, pocketServer ? draftDirectory : undefined);
         sessId = session.id;
         if (pocketOptions || inlinePlan) {
           setPocketTurnOptions(prev => {
@@ -4984,7 +5002,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         if (isBackendUnavailableError(message)) {
           showBackendMissingInstallAlert(messageBackend);
         } else {
-          Alert.alert(t('common.error'), t('aiPanel.failedCreateSession'));
+          Alert.alert(t('aiPanel.failedCreateSession'), message || undefined);
         }
         return null;
       }
@@ -5607,6 +5625,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
       .map((t) => ({
         id: t.id,
         title: t.title,
+        cwd: t.cwd,
         backend: t.backend,
         status: sessionStatuses[t.sessionId!],
         connectionId: activeConnectionId ?? undefined,
@@ -5765,7 +5784,20 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         />
       )}
 
-      {/* Backend Picker */}
+      {/* New session folder or backend picker */}
+      {pocketServer && activeConnectionId ? (
+        <SessionFolderPicker
+          key={activeConnectionId}
+          visible={status === "connected" && folderPickerConnection === activeConnectionId}
+          host={pocketConnectionLabel({ origin: pocketServer })}
+          initialDirectory={getComposerDraft(JSON.stringify([draftScope, "codex", "new"])).cwd}
+          listDirectories={ai.listSessionDirectories}
+          listWorkspaceFolders={ai.listSessionWorkspaceFolders}
+          canConfirm={drafts !== null && !submittingPrompt}
+          onClose={() => setFolderPickerConnection(null)}
+          onChoose={chooseDraftDirectory}
+        />
+      ) : null}
       <InfoSheet
         visible={backendPickerVisible}
         onClose={() => setBackendPickerVisible(false)}
@@ -6098,6 +6130,24 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
                 setComposerHeight(height);
               }}
             >
+              {pocketServer && !activeSessionId && (
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel={t('aiPanel.sessionFolder.title')}
+                  disabled={submittingPrompt}
+                  onPress={() => {
+                    Keyboard.dismiss();
+                    createNewTab();
+                  }}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 34, paddingHorizontal: 10 }}
+                >
+                  <Folder size={15} color={colors.fg.muted} />
+                  <Text numberOfLines={1} ellipsizeMode="middle" style={{ flexShrink: 1, color: colors.fg.muted, fontFamily: fonts.sans.medium, fontSize: typography.caption }}>
+                    {draftDirectory || t('aiPanel.sessionFolder.defaultDirectory')}
+                  </Text>
+                  <ChevronDown size={14} color={colors.fg.muted} />
+                </TouchableOpacity>
+              )}
               {pendingAttachments.length > 0 && (
                 <ScrollView
                   horizontal

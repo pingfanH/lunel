@@ -2281,6 +2281,7 @@ export class CodexProvider implements AIProvider {
     return {
       id: session.id,
       title: session.title,
+      cwd: session.cwd,
       time: {
         created: session.createdAt,
         updated: session.updatedAt,

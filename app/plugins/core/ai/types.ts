@@ -11,6 +11,8 @@ export interface AIEvent {
 export interface AISession {
   id: string;
   title: string;
+  cwd?: string;
+  directory?: string;
   model?: string;
   reasoningEffort?: string;
   time: { created: number; updated: number };

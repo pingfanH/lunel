@@ -6,6 +6,7 @@ import type { AIFileAttachment, CodexSkill } from "./types";
 
 export interface ComposerDraft {
   text: string;
+  cwd?: string;
   attachments: AIFileAttachment[];
   taggedFiles: { path: string; name: string }[];
   skills: CodexSkill[];
@@ -72,14 +73,15 @@ export function updateComposerDraft(key: string, update: (draft: ComposerDraft) 
   const updated = update(draft);
   if (draft === updated) return Promise.resolve();
   const next = { ...drafts };
-  if (updated.text || updated.attachments.length || updated.taggedFiles.length || updated.skills.length) next[key] = updated;
+  if (updated.cwd || updated.text || updated.attachments.length || updated.taggedFiles.length || updated.skills.length) next[key] = updated;
   else delete next[key];
   return writeDrafts(next);
 }
 
 export function moveComposerDraft(from: string, to: string) {
   if (from === to || !drafts?.[from]) return Promise.resolve();
-  const next = { ...drafts, [to]: drafts[from] };
+  const { text, attachments, taggedFiles, skills } = drafts[from];
+  const next = { ...drafts, [to]: { text, attachments, taggedFiles, skills } };
   delete next[from];
   return writeDrafts(next);
 }

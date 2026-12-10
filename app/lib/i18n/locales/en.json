@@ -165,6 +165,7 @@
     "sessionStatusError": "Error",
     "manageConnections": "Connections and sessions",
     "allConnections": "All connections",
+    "unknownSessionFolder": "Unknown folder",
     "connectionSessions": "Choose a host to show only its sessions",
     "connectionUnavailable": "This connection is unavailable",
     "connectionExpired": "Pairing expired. Connect again in settings."
@@ -369,6 +370,16 @@
     "pocketFullAccessConfirm": "Full access lets Codex run commands outside the sandbox without asking. This changes the conversation’s permissions.",
     "permissionFullAccess": "Full Access",
     "newSessionTitle": "New Session",
+    "sessionFolder": {
+      "title": "Choose a working folder",
+      "path": "Absolute path on this computer",
+      "defaultDirectory": "Use default folder",
+      "choose": "Use this folder",
+      "browse": "Browse workspace",
+      "recent": "Recent folders",
+      "parent": "Parent folder",
+      "browseError": "Could not open this folder. You can enter a path directly."
+    },
     "newSessionDesc": "Choose an AI backend to start a new session",
     "codexDesc": "OpenAI Codex CLI",
     "opencodeDesc": "The open source AI coding agent",
