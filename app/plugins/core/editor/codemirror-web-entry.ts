@@ -54,6 +54,8 @@ import {
   placeholder,
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { attachEditorSurfaces } from "./editor-surfaces";
+import { isMarkdownFile } from "./markdown-file";
 
 interface CreateEditorOptions {
   parent: HTMLElement;
@@ -94,9 +96,13 @@ declare global {
       getSearchInfo: () => { current: number; total: number };
       focus: () => void;
       blur: () => void;
+      requestMeasure: () => void;
     };
+    __lunelAttachEditorSurfaces?: typeof attachEditorSurfaces;
   }
 }
+
+window.__lunelAttachEditorSurfaces = attachEditorSurfaces;
 
 function getLanguageExtension(fileName: string) {
   const normalized = fileName.toLowerCase();
@@ -133,7 +139,7 @@ function getLanguageExtension(fileName: string) {
     return xml();
   }
 
-  if (normalized.endsWith(".md") || normalized.endsWith(".markdown")) {
+  if (isMarkdownFile(normalized)) {
     return markdown();
   }
 
@@ -374,12 +380,12 @@ function createTheme(options: CreateEditorOptions) {
       backgroundColor: options.backgroundColor,
       color: options.foregroundColor,
       fontFamily: options.fontFamily,
-      fontSize: `${options.fontSize}px`,
+      fontSize: "var(--editor-font-size)",
     },
     ".cm-scroller": {
       overflow: "auto",
       fontFamily: options.fontFamily,
-      lineHeight: `${options.lineHeight}px`,
+      lineHeight: String(options.lineHeight / options.fontSize),
     },
     ".cm-content, .cm-gutter": {
       minHeight: "100%",
@@ -600,6 +606,9 @@ window.__lunelCreateCodeMirrorEditor = function createCodeMirrorEditor(options: 
     },
     blur() {
       view.contentDOM.blur();
+    },
+    requestMeasure() {
+      view.requestMeasure();
     },
   };
 };

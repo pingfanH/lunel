@@ -378,7 +378,10 @@
       "browse": "Browse workspace",
       "recent": "Recent folders",
       "parent": "Parent folder",
-      "browseError": "Could not open this folder. You can enter a path directly."
+      "browseError": "Could not load this folder.",
+      "outsideWorkspace": "This path is outside the browsable workspace. You can still try to use it for the new session.",
+      "invalidDirectory": "This path does not exist or is not a folder.",
+      "absolutePath": "Enter an absolute path starting with /."
     },
     "newSessionDesc": "Choose an AI backend to start a new session",
     "codexDesc": "OpenAI Codex CLI",
@@ -753,6 +756,8 @@
     "micPermDesc": "This app uses the microphone so you can speak commands instead of typing in the terminal. Voice is sent to our servers for transcription only — we don't store or log it. Please enable microphone access in Settings to use this feature."
   },
   "editor": {
+    "previewMarkdown": "Preview Markdown",
+    "editMarkdown": "Back to editing",
     "searchPlaceholder": "Search...",
     "replacePlaceholder": "Replace with...",
     "replaceAll": "All",

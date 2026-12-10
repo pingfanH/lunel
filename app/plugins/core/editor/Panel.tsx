@@ -12,7 +12,7 @@ import { logger } from "@/lib/logger";
 import { usePlugins } from "@/plugins/context";
 import { DrawerActions, useNavigation } from "@react-navigation/native";
 import * as Haptics from "expo-haptics";
-import { ChevronDown, ChevronUp, File, Folder, Keyboard as KeyboardIcon, Save, Search, Star, X } from "lucide-react-native";
+import { ChevronDown, ChevronUp, Eye, File, Folder, Keyboard as KeyboardIcon, Pencil, Save, Search, Star, X } from "lucide-react-native";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
@@ -30,6 +30,7 @@ import { useKeyboardHandler } from "react-native-keyboard-controller";
 import { WebView, WebViewMessageEvent } from "react-native-webview";
 import { PluginPanelProps } from "../../types";
 import { CODEMIRROR_WEB_BUNDLE } from "./codemirrorWebBundle";
+import { isMarkdownFile } from "./markdown-file";
 import { registerEditorController } from "./store";
 import { getScopedEditorDraft, getToolRecords, saveToolRecords, setScopedEditorDraft } from "../../conversationTools";
 
@@ -181,6 +182,10 @@ function createEditorHtml({
 
       body {
         overflow: hidden;
+        touch-action: pan-x pan-y;
+        --editor-font-size: ${fontSize}px;
+        --preview-font-size: ${Math.max(14, fontSize)}px;
+        -webkit-text-size-adjust: 100%;
       }
 
       #editor {
@@ -192,10 +197,32 @@ function createEditorHtml({
       .cm-panels {
         display: none !important;
       }
+
+      #preview {
+        box-sizing: border-box;
+        width: 100%;
+        height: 100%;
+        overflow: auto;
+        color: ${foregroundColor};
+        font: var(--preview-font-size)/1.55 system-ui, sans-serif;
+      }
+
+      #preview article { max-width: 760px; margin: auto; padding: 18px; overflow-wrap: anywhere; }
+      #preview h1, #preview h2, #preview h3 { line-height: 1.24; }
+      #preview h1:first-child, #preview h2:first-child { margin-top: 0; }
+      #preview a { color: inherit; text-decoration: underline; }
+      #preview blockquote { margin-inline: 0; padding-inline-start: 1em; border-inline-start: 3px solid ${placeholderColor}; }
+      #preview pre, #preview code { background: ${activeLineColor}; border-radius: 0.35em; }
+      #preview code { font-size: 0.88em; padding: 0.12em 0.25em; }
+      #preview pre { overflow: auto; padding: 0.75em; }
+      #preview pre code { padding: 0; }
+      #preview table { border-collapse: collapse; }
+      #preview th, #preview td { border: 1px solid ${placeholderColor}; padding: 0.3em 0.65em; }
     </style>
   </head>
   <body>
     <div id="editor"></div>
+    <div id="preview" hidden><article></article></div>
     <script>
       ${CODEMIRROR_WEB_BUNDLE}
     </script>
@@ -231,8 +258,24 @@ function createEditorHtml({
           }
         });
 
+        var surfaces = window.__lunelAttachEditorSurfaces({
+          editor: root,
+          preview: document.getElementById('preview'),
+          baseSize: config.fontSize,
+          onLink: function (url) { postMessage('previewLink', url); },
+          onZoom: function () { editor.requestMeasure(); }
+        });
+        var isPreview = false;
+
+        window.__lunelSetPreview = function (enabled) {
+          isPreview = enabled;
+          if (enabled) editor.blur();
+          surfaces.setPreview(enabled, editor.getValue());
+        };
+
         window.__lunelSetValue = function (value) {
           editor.setValue(value);
+          if (isPreview) surfaces.setPreview(true, editor.getValue());
         };
 
         window.__lunelSetFileName = function (fileName) {
@@ -305,7 +348,7 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
   const { t } = useTranslation();
   const { colors, fonts, fontSelection, isDark } = useTheme();
   const { fireData, onDataEvent } = useConnection();
-  const { openTab, setDrawerContentVariant, toolRecordRequest, setToolRecordRequest } = usePlugins();
+  const { openTab, setDrawerContentVariant, showChatLink, toolRecordRequest, setToolRecordRequest } = usePlugins();
   const { config } = useEditorConfig();
   const { showEditorReviewButton, requestEditorReview } = useReviewPrompt();
   const { fs } = useApi(conversationScope?.workspaceThreadId);
@@ -345,6 +388,7 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
   const [replaceQuery, setReplaceQuery] = useState("");
   const [searchMatchInfo, setSearchMatchInfo] = useState<{ current: number; total: number } | null>(null);
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
+  const [previewTabId, setPreviewTabId] = useState<string | null>(null);
   const searchInputRef = useRef<any>(null);
   const tabsRef = useRef<EditorTab[]>([]);
   const saveTimeoutsRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -836,6 +880,8 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
   const activeTabPath = activeTab?.path ?? "";
   const activeTabIsDeleted = !!activeTab?.isDeleted;
   const activeTabHasLoadError = !!activeTab?.loadError;
+  const canPreview = !!activeTab && !activeTab.isLoading && !activeTabHasLoadError && isMarkdownFile(activeTabPath);
+  const previewing = canPreview && previewTabId === activeTabEditorId;
 
   const syncWebViewState = useCallback((tabId: string, content: string, readOnly: boolean, fileName: string, wrapLines: boolean) => {
     webViewRef.current?.injectJavaScript(`
@@ -843,14 +889,20 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
       window.__lunelSetFileName && window.__lunelSetFileName('${escapeForSingleQuotedJs(fileName)}');
       window.__lunelSetWrapLines && window.__lunelSetWrapLines(${wrapLines ? "true" : "false"});
       window.__lunelSetReadOnly && window.__lunelSetReadOnly(${readOnly ? "true" : "false"});
+      window.__lunelSetPreview && window.__lunelSetPreview(${previewing ? "true" : "false"});
       true;
     `);
     webViewContentRef.current[tabId] = content;
-  }, []);
+  }, [previewing]);
 
   const handleWebViewMessage = useCallback((event: WebViewMessageEvent) => {
     try {
       const payload = JSON.parse(event.nativeEvent.data) as { type?: string; value?: string };
+
+      if (payload.type === "previewLink" && previewing && typeof payload.value === "string") {
+        showChatLink(payload.value);
+        return;
+      }
 
       if (payload.type === "searchInfo") {
         try {
@@ -890,7 +942,7 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
     } catch {
       // Ignore malformed messages from the editor webview.
     }
-  }, [activeTabId, config.wrapLines, syncWebViewState, updateTabContent]);
+  }, [activeTabId, config.wrapLines, previewing, showChatLink, syncWebViewState, updateTabContent]);
 
   useEffect(() => {
     if (!activeTabId || !activeTab) {
@@ -903,13 +955,14 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
         window.__lunelSetFileName && window.__lunelSetFileName('${escapeForSingleQuotedJs(activeTabPath)}');
         window.__lunelSetWrapLines && window.__lunelSetWrapLines(${config.wrapLines ? "true" : "false"});
         window.__lunelSetReadOnly && window.__lunelSetReadOnly(${activeTabIsDeleted || activeTabHasLoadError ? "true" : "false"});
+        window.__lunelSetPreview && window.__lunelSetPreview(${previewing ? "true" : "false"});
         true;
       `);
       return;
     }
 
     syncWebViewState(activeTabId, activeTabContent, activeTabIsDeleted || activeTabHasLoadError, activeTabPath, config.wrapLines);
-  }, [activeTab, activeTabContent, activeTabHasLoadError, activeTabId, activeTabIsDeleted, activeTabPath, config.wrapLines, syncWebViewState]);
+  }, [activeTab, activeTabContent, activeTabHasLoadError, activeTabId, activeTabIsDeleted, activeTabPath, config.wrapLines, previewing, syncWebViewState]);
 
   const editorHtml = useMemo(() => {
     if (!activeTabEditorId) {
@@ -1075,6 +1128,15 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
     openTab("explorer");
   }, [navigation, openTab, setDrawerContentVariant]);
 
+  const togglePreview = useCallback(() => {
+    if (!activeTabEditorId) return;
+    if (!previewing) {
+      closeSearchPanel();
+      Keyboard.dismiss();
+    }
+    setPreviewTabId(previewing ? null : activeTabEditorId);
+  }, [activeTabEditorId, closeSearchPanel, previewing]);
+
   const headerAccessory = useMemo(() => {
     if (!activeTab && !showEditorReviewButton) {
       return null;
@@ -1102,7 +1164,13 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
         ) : null}
         {activeTab ? (
           <>
-            <TouchableOpacity
+            {canPreview && (
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel={t(previewing ? 'editor.editMarkdown' : 'editor.previewMarkdown')}
+                onPress={togglePreview} style={styles.headerAction}>
+                {previewing ? <Pencil size={21} color={colors.fg.muted} /> : <Eye size={21} color={colors.fg.muted} />}
+              </TouchableOpacity>
+            )}
+            {!previewing && <TouchableOpacity
               onPress={isSearchOpen ? closeSearchPanel : openSearchPanel}
               style={styles.headerAction}
               hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
@@ -1111,7 +1179,7 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
                 ? <X size={22} color={colors.fg.muted} strokeWidth={2} />
                 : <Search size={22} color={colors.fg.muted} strokeWidth={2} />
               }
-            </TouchableOpacity>
+            </TouchableOpacity>}
             <TouchableOpacity
               onPress={handleFilesButtonPress}
               style={styles.headerAction}
@@ -1125,6 +1193,7 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
     );
   }, [
     activeTab,
+    canPreview,
     closeSearchPanel,
     colors.accent.default,
     colors.fg.muted,
@@ -1133,7 +1202,10 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
     handleReviewPress,
     isSearchOpen,
     openSearchPanel,
+    previewing,
     showEditorReviewButton,
+    t,
+    togglePreview,
   ]);
 
   return (
@@ -1146,12 +1218,12 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
         titleMenuTabs={{ items: tabs, activeId: activeTabId ?? undefined, onPress: setActiveTabId, onClose: closeTab }}
         colors={colors}
         showBottomBorder={!!activeTab && !isSearchOpen}
-        rightAccessoryWidth={showEditorReviewButton ? 172 : 100}
+        rightAccessoryWidth={(showEditorReviewButton ? 172 : 100) + (canPreview && !previewing ? 34 : 0)}
         rightAccessory={headerAccessory}
       />
 
       <View style={[styles.content, {  }]}>
-        {isSearchOpen && (
+        {isSearchOpen && !previewing && (
           <View style={[styles.searchPanel, { backgroundColor: colors.bg.base, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border.secondary }]}>
             <View style={styles.searchRow}>
               <TextInput
@@ -1269,8 +1341,10 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
                 ref={webViewRef}
                 source={{ html: editorHtml }}
                 originWhitelist={["*"]}
+                onShouldStartLoadWithRequest={({ url }) => url === "about:blank"}
                 onLoadEnd={handleWebViewLoadEnd}
                 onMessage={handleWebViewMessage}
+                setBuiltInZoomControls={false}
                 keyboardDisplayRequiresUserAction={false}
                 hideKeyboardAccessoryView={true}
                 scrollEnabled={false}
@@ -1288,7 +1362,7 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
             </View>
           )}
         </View>
-        {activeTab && (isKeyboardVisible || !config.autoSave) ? (
+        {activeTab && ((!previewing && isKeyboardVisible) || !config.autoSave) ? (
           <Animated.View
             pointerEvents="box-none"
             style={[
@@ -1313,13 +1387,13 @@ export default function EditorPanel({ bottomBarHeight: _bottomBarHeight, isActiv
                 <Save size={20} color={colors.fg.muted} strokeWidth={2} />
               </TouchableOpacity>
             ) : null}
-            <TouchableOpacity
+            {!previewing && <TouchableOpacity
               onPress={handleKeyboardButtonPress}
               style={[styles.floatingActionButton, { backgroundColor: colors.bg.raised, borderColor: colors.border.secondary }]}
               activeOpacity={0.7}
             >
               <KeyboardIcon size={22} color={colors.fg.muted} strokeWidth={2} />
-            </TouchableOpacity>
+            </TouchableOpacity>}
           </Animated.View>
         ) : null}
       </View>

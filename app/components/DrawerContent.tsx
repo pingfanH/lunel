@@ -46,10 +46,12 @@ import {
   Alert,
   Animated,
   AppState,
+  BackHandler,
   Easing,
   Image,
   InteractionManager,
   Keyboard,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -231,7 +233,9 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
   const [editorTreeError, setEditorTreeError] = useState<string | null>(null);
   const [selectedSessionAction, setSelectedSessionAction] = useState<SessionItem | null>(null);
   const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
-  const [connectionsExpanded, setConnectionsExpanded] = useState(false);
+  const [connectionMenu, setConnectionMenu] = useState<{ top: number; height: number; drawerHeight: number } | null>(null);
+  const drawerRef = useRef<View>(null);
+  const connectionTitleRef = useRef<View>(null);
   const [connectionSessions, setConnectionSessions] = useState<Record<string, SessionItem[]>>({});
   const [connectionErrors, setConnectionErrors] = useState<Record<string, string>>({});
   const [connectionsLoading, setConnectionsLoading] = useState(false);
@@ -264,12 +268,32 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
   useEffect(() => {
     if (drawerStatus === "closed") {
       handleCancelSearch();
-      setConnectionsExpanded(false);
+      setConnectionMenu(null);
       setExpandedBackends(new Set());
       setLoadingBackends(new Set());
       setDrawerContentVariant("default");
     }
   }, [drawerStatus, setDrawerContentVariant]);
+
+  useEffect(() => {
+    if (!connectionMenu) return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      setConnectionMenu(null);
+      return true;
+    });
+    return () => subscription.remove();
+  }, [connectionMenu]);
+
+  const openConnectionMenu = () => {
+    const drawer = drawerRef.current;
+    const anchor = connectionTitleRef.current;
+    if (!drawer || !anchor) return;
+    drawer.measureInWindow((_x, drawerY, _width, drawerHeight) => {
+      anchor.measureInWindow((_left, y, _w, height) => {
+        if (height > 0) setConnectionMenu({ top: y - drawerY, height, drawerHeight });
+      });
+    });
+  };
 
   useEffect(() => {
     return () => {
@@ -829,7 +853,10 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
     <TouchableOpacity
       accessibilityRole="button"
       activeOpacity={0.7}
-      onPress={() => closeDrawerThen(() => router.push('/settings/app'))}
+      onPress={() => {
+        setConnectionMenu(null);
+        closeDrawerThen(() => router.push('/settings/app'));
+      }}
       style={styles.connectionTextRow}
     >
       <Text style={{ color: colors.accent.default, fontFamily: fonts.sans.regular, fontSize: typography.body }}>
@@ -977,7 +1004,7 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
   );
 
   return (
-    <View style={{ flex: 1, backgroundColor: colors.bg.base }}>
+    <View ref={drawerRef} collapsable={false} style={{ flex: 1, backgroundColor: colors.bg.base }}>
       <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
 
         {!shouldHideSearchAndSessions ? (
@@ -1032,53 +1059,22 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
               {drawerNavigation}
               {isAiPlugin ? (
                 canFilterConnections ? (
-                  <View>
+                  <View ref={connectionTitleRef} collapsable={false}>
                     <TouchableOpacity
                       accessibilityRole="button"
                       accessibilityLabel={t('settingsApp.switchConnection') + ': ' + connectionTitle}
-                      accessibilityState={{ expanded: connectionsExpanded }}
+                      accessibilityState={{ expanded: !!connectionMenu }}
                       activeOpacity={0.7}
-                      onPress={() => setConnectionsExpanded(expanded => !expanded)}
+                      onPress={openConnectionMenu}
                       style={styles.connectionTitleRow}
                     >
                       <Text numberOfLines={1} style={[styles.connectionTitle, { color: colors.fg.muted, fontFamily: fonts.sans.medium }]}>
                         {connectionTitle}
                       </Text>
-                      {connectionsExpanded
+                      {connectionMenu
                         ? <ChevronUp size={16} color={colors.fg.muted} strokeWidth={2} />
                         : <ChevronDown size={16} color={colors.fg.muted} strokeWidth={2} />}
                     </TouchableOpacity>
-                    {connectionsExpanded ? (
-                      <View style={styles.connectionTextSection}>
-                        {connectionOptions.map(connection => {
-                          const selected = selectedConnectionId === connection.id;
-                          const error = connection.id ? connectionErrors[connection.id] : undefined;
-                          return (
-                            <TouchableOpacity
-                              key={connection.id ?? 'all'}
-                              accessibilityRole="radio"
-                              accessibilityState={{ selected }}
-                              activeOpacity={0.7}
-                              onPress={() => {
-                                setSelectedConnectionId(connection.id);
-                                setConnectionsExpanded(false);
-                              }}
-                              style={styles.connectionTextRow}
-                            >
-                              <Text numberOfLines={1} style={{ flex: 1, color: selected ? colors.fg.default : colors.fg.muted, fontFamily: fonts.sans.regular, fontSize: typography.body }}>
-                                {connection.label}
-                              </Text>
-                              {error || selected ? (
-                                <Text style={{ color: error ? colors.git.deleted : colors.accent.default, fontFamily: fonts.sans.regular, fontSize: typography.caption }}>
-                                  {error ? t('drawer.connectionUnavailable') : t('common.current')}
-                                </Text>
-                              ) : null}
-                            </TouchableOpacity>
-                          );
-                        })}
-                        {addConnectionRow}
-                      </View>
-                    ) : null}
                   </View>
                 ) : connectionsLoading ? null : addConnectionRow
               ) : (
@@ -1241,6 +1237,51 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
         />
 
       </SafeAreaView>
+      {connectionMenu && drawerStatus === 'open' && canFilterConnections && !shouldHideSearchAndSessions && (
+        <View style={styles.connectionOverlay} pointerEvents="box-none">
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setConnectionMenu(null)} accessibilityElementsHidden importantForAccessibility="no" />
+          <View
+            accessibilityViewIsModal
+            style={[
+              styles.connectionBubble,
+              connectionMenu.drawerHeight - connectionMenu.top - connectionMenu.height >= Math.min(196, connectionMenu.top)
+                ? { top: connectionMenu.top + connectionMenu.height + 4, maxHeight: connectionMenu.drawerHeight - connectionMenu.top - connectionMenu.height - 16 }
+                : { bottom: connectionMenu.drawerHeight - connectionMenu.top + 4, maxHeight: connectionMenu.top - 16 },
+              { backgroundColor: colors.bg.raised, borderColor: colors.border.secondary },
+            ]}
+          >
+            <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.connectionTextSection}>
+              {connectionOptions.map(connection => {
+                const selected = selectedConnectionId === connection.id;
+                const error = connection.id ? connectionErrors[connection.id] : undefined;
+                return (
+                  <TouchableOpacity
+                    key={connection.id ?? 'all'}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected }}
+                    activeOpacity={0.7}
+                    onPress={() => {
+                      setSelectedConnectionId(connection.id);
+                      setConnectionMenu(null);
+                    }}
+                    style={[styles.connectionTextRow, selected && { backgroundColor: colors.bg.elevated }]}
+                  >
+                    <Text numberOfLines={1} style={{ flex: 1, color: selected ? colors.fg.default : colors.fg.muted, fontFamily: fonts.sans.regular, fontSize: typography.body }}>
+                      {connection.label}
+                    </Text>
+                    {error || selected ? (
+                      <Text style={{ color: error ? colors.git.deleted : colors.accent.default, fontFamily: fonts.sans.regular, fontSize: typography.caption }}>
+                        {error ? t('drawer.connectionUnavailable') : t('common.current')}
+                      </Text>
+                    ) : null}
+                  </TouchableOpacity>
+                );
+              })}
+              {addConnectionRow}
+            </ScrollView>
+          </View>
+        </View>
+      )}
     </View>
   );
 }
@@ -1304,9 +1345,20 @@ const styles = StyleSheet.create({
     paddingTop: 0,
     gap: 4,
   },
-  connectionTextSection: {
-    paddingBottom: 10,
+  connectionOverlay: { ...StyleSheet.absoluteFillObject, zIndex: 5 },
+  connectionBubble: {
+    position: 'absolute',
+    left: 10,
+    right: 10,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    elevation: 8,
+    shadowColor: '#000',
+    shadowOpacity: 0.18,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
   },
+  connectionTextSection: { padding: 5 },
   connectionTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1324,6 +1376,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+    minHeight: 44,
+    borderRadius: 10,
     paddingHorizontal: 14,
     paddingVertical: 7,
   },

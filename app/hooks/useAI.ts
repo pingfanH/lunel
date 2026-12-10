@@ -56,7 +56,9 @@ export function useAI(events?: AIEvents) {
 
   const listSessionWorkspaceFolders = useCallback(async (path: string) => {
     const response = await sendControl('ai', 'sessionWorkspaceFolders', { path });
-    if (!response.ok) throw new Error(response.error?.message || 'Failed to load workspace folders');
+    if (!response.ok) {
+      throw Object.assign(new Error(response.error?.message || 'Failed to load workspace folders'), { code: response.error?.code });
+    }
     return response.payload as { rootDir: string; folders: string[] };
   }, [sendControl]);
 

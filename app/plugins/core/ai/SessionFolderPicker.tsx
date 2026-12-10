@@ -17,7 +17,18 @@ type Props = {
   listWorkspaceFolders: (path: string) => Promise<{ rootDir: string; folders: string[] }>;
 };
 
-type Workspace = { parts: string[]; folders: string[] };
+type Workspace = { path: string; root: string; folders: string[] };
+type BrowseError = 'browseError' | 'outsideWorkspace' | 'invalidDirectory' | 'absolutePath';
+
+// Pocket paths are POSIX, including hosts deployed through WSL.
+function normalizePath(path: string) {
+  const parts: string[] = [];
+  for (const part of path.split('/')) {
+    if (part === '..') parts.pop();
+    else if (part && part !== '.') parts.push(part);
+  }
+  return '/' + parts.join('/');
+}
 
 export default function SessionFolderPicker({
   visible, host, initialDirectory, canConfirm, onClose, onChoose, listDirectories, listWorkspaceFolders,
@@ -27,10 +38,12 @@ export default function SessionFolderPicker({
   const [directory, setDirectory] = useState(initialDirectory ?? '');
   const [recent, setRecent] = useState<string[]>([]);
   const [currentDirectory, setCurrentDirectory] = useState<string>();
+  const [browsing, setBrowsing] = useState(false);
   const [workspace, setWorkspace] = useState<Workspace>();
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
-  const [workspaceError, setWorkspaceError] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<BrowseError>();
   const workspaceRequest = useRef(0);
+  const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (!visible) return;
@@ -38,34 +51,61 @@ export default function SessionFolderPicker({
     setDirectory(initialDirectory ?? '');
     setRecent([]);
     setCurrentDirectory(undefined);
+    setBrowsing(false);
     setWorkspace(undefined);
     setWorkspaceLoading(false);
-    setWorkspaceError(false);
+    setWorkspaceError(undefined);
     void listDirectories().then(result => {
       if (!active) return;
       setRecent(result.directories);
       setCurrentDirectory(result.currentDirectory);
     }).catch(() => {});
-    return () => { active = false; workspaceRequest.current++; };
+    return () => {
+      active = false;
+      workspaceRequest.current++;
+      if (refreshTimer.current !== null) clearTimeout(refreshTimer.current);
+    };
   }, [visible, initialDirectory, listDirectories]);
 
-  const browse = async (parts: string[]) => {
+  const browse = (path: string, delay = 0) => {
     const request = ++workspaceRequest.current;
-    setWorkspaceLoading(true);
-    setWorkspaceError(false);
-    try {
-      const { rootDir, folders } = await listWorkspaceFolders(parts.join('/') || '.');
-      if (request !== workspaceRequest.current) return;
-      setWorkspace({ parts, folders: [...folders].sort((a, b) => a.localeCompare(b)) });
-      setDirectory(parts.length ? [rootDir.endsWith('/') ? rootDir.slice(0, -1) : rootDir, ...parts].join('/') : rootDir);
-    } catch {
-      if (request === workspaceRequest.current) setWorkspaceError(true);
-    } finally {
-      if (request === workspaceRequest.current) setWorkspaceLoading(false);
+    if (refreshTimer.current !== null) clearTimeout(refreshTimer.current);
+    setWorkspace(undefined);
+    setWorkspaceError(undefined);
+    setBrowsing(Boolean(path));
+    if (!path || (path !== '.' && !path.startsWith('/'))) {
+      setWorkspaceLoading(false);
+      if (path) setWorkspaceError('absolutePath');
+      return;
     }
+    setWorkspaceLoading(true);
+    refreshTimer.current = setTimeout(async () => {
+      refreshTimer.current = null;
+      try {
+        const { rootDir, folders } = await listWorkspaceFolders(path);
+        if (request !== workspaceRequest.current) return;
+        const root = normalizePath(rootDir);
+        setWorkspace({ path: path === '.' ? root : normalizePath(path), root, folders: [...folders].sort((a, b) => a.localeCompare(b)) });
+        if (path === '.') setDirectory(rootDir);
+      } catch (error) {
+        if (request !== workspaceRequest.current) return;
+        const code = (error as { code?: string } | undefined)?.code;
+        setWorkspaceError(code === 'forbidden' ? 'outsideWorkspace'
+          : code === 'ENOENT' || code === 'ENOTDIR' ? 'invalidDirectory' : 'browseError');
+      } finally {
+        if (request === workspaceRequest.current) setWorkspaceLoading(false);
+      }
+    }, delay);
   };
 
-  const canChooseDirectory = canConfirm && !workspaceLoading && directory.trim().startsWith('/');
+  const updateDirectory = (path: string, delay = 0) => {
+    setDirectory(path);
+    browse(path.trim(), delay);
+  };
+  const parent = workspace && workspace.path !== workspace.root
+    ? workspace.path.slice(0, workspace.path.lastIndexOf('/')) || '/'
+    : undefined;
+  const canChooseDirectory = canConfirm && !workspaceLoading && workspaceError !== 'invalidDirectory' && directory.trim().startsWith('/');
   const text = { color: colors.fg.default, fontFamily: fonts.sans.regular, fontSize: typography.body };
   const muted = { ...text, color: colors.fg.muted, fontSize: typography.caption };
   // Keep the connection and path visible even while the folder list scrolls.
@@ -74,7 +114,7 @@ export default function SessionFolderPicker({
       <TextInput
         accessibilityLabel={t('aiPanel.sessionFolder.path')}
         value={directory}
-        onChangeText={setDirectory}
+        onChangeText={path => updateDirectory(path, 280)}
         placeholder={t('aiPanel.sessionFolder.path')}
         placeholderTextColor={colors.fg.subtle}
         autoCapitalize="none"
@@ -97,35 +137,34 @@ export default function SessionFolderPicker({
         </TouchableOpacity>
       </View>
       <ScrollView style={styles.list} keyboardShouldPersistTaps="handled">
-        {!workspace ? (
-          <TouchableOpacity accessibilityRole="button" disabled={workspaceLoading} onPress={() => void browse([])} style={styles.row}>
+        {!browsing || workspaceError ? (
+          <TouchableOpacity accessibilityRole="button" onPress={() => browse('.')} style={styles.row}>
             <Folder size={17} color={colors.fg.muted} />
             <Text style={[text, styles.rowLabel]}>{t('aiPanel.sessionFolder.browse')}</Text>
             {!workspaceLoading && <ChevronRight size={16} color={colors.fg.muted} />}
           </TouchableOpacity>
-        ) : (
+        ) : null}
+        {browsing && (
           <>
-            <TouchableOpacity accessibilityRole="button" disabled={workspaceLoading} onPress={() => setWorkspace(undefined)} style={styles.row}>
+            <TouchableOpacity accessibilityRole="button" onPress={() => browse('')} style={styles.row}>
               <Text style={[muted, styles.rowLabel]}>{t('aiPanel.sessionFolder.recent')}</Text>
             </TouchableOpacity>
-            {workspace.parts.length > 0 && (
-              <TouchableOpacity accessibilityRole="button" disabled={workspaceLoading} onPress={() => void browse(workspace.parts.slice(0, -1))} style={styles.row}>
-                <ArrowUp size={17} color={colors.fg.muted} />
-                <Text style={[text, styles.rowLabel]}>{t('aiPanel.sessionFolder.parent')}</Text>
-              </TouchableOpacity>
-            )}
+            <TouchableOpacity accessibilityRole="button" disabled={!parent} accessibilityState={{ disabled: !parent }}
+              onPress={() => parent && updateDirectory(parent)} style={[styles.row, !parent && { opacity: 0.45 }]}>
+              <ArrowUp size={17} color={colors.fg.muted} />
+              <Text style={[text, styles.rowLabel]}>../ {t('aiPanel.sessionFolder.parent')}</Text>
+            </TouchableOpacity>
           </>
         )}
         {workspaceLoading && <ActivityIndicator color={colors.fg.muted} style={styles.notice} />}
-        {workspaceError && <Text style={[muted, styles.notice]}>{t('aiPanel.sessionFolder.browseError')}</Text>}
-        {!workspace && recent.length > 0 && <Text style={[muted, styles.notice]}>{t('aiPanel.sessionFolder.recent')}</Text>}
-        {(workspace ? workspace.folders : recent).map(path => (
+        {workspaceError && <Text style={[muted, styles.notice]}>{t('aiPanel.sessionFolder.' + workspaceError)}</Text>}
+        {!browsing && recent.length > 0 && <Text style={[muted, styles.notice]}>{t('aiPanel.sessionFolder.recent')}</Text>}
+        {(browsing ? workspace?.folders ?? [] : recent).map(path => (
           <TouchableOpacity
             key={path}
             accessibilityRole="button"
             accessibilityLabel={path}
-            disabled={workspaceLoading}
-            onPress={() => workspace ? void browse([...workspace.parts, path]) : setDirectory(path)}
+            onPress={() => updateDirectory(workspace ? normalizePath(workspace.path + '/' + path) : path)}
             style={styles.row}
           >
             <Folder size={17} color={colors.fg.muted} />

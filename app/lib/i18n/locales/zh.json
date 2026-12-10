@@ -379,8 +379,11 @@
       "choose": "使用此文件夹",
       "browse": "浏览工作区",
       "recent": "最近使用的文件夹",
-      "parent": "上一级文件夹",
-      "browseError": "无法打开此文件夹，也可以直接输入路径。"
+      "parent": "上级",
+      "browseError": "暂时无法读取目录。",
+      "outsideWorkspace": "此路径在可浏览的工作区之外，仍可尝试使用此路径创建会话。",
+      "invalidDirectory": "此路径不存在或不是文件夹。",
+      "absolutePath": "请输入以 / 开头的绝对路径。"
     },
     "newSessionDesc": "选择 AI 后端以开始新会话",
     "codexDesc": "OpenAI Codex CLI",
@@ -755,6 +758,8 @@
     "micPermDesc": "此应用使用麦克风，让您可以在终端中说出命令而无需打字。语音仅用于转录，不会被存储或记录。请在设置中启用麦克风权限以使用此功能。"
   },
   "editor": {
+    "previewMarkdown": "预览 Markdown",
+    "editMarkdown": "返回编辑",
     "searchPlaceholder": "搜索...",
     "replacePlaceholder": "替换为...",
     "replaceAll": "全部",
