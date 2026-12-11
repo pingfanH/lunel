@@ -42,6 +42,7 @@ export interface Response {
 }
 
 type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+type InteractionBlockReason = 'offline' | 'reconnecting' | 'pocket-unreachable' | 'codex-unreachable';
 export type SessionState = 'idle' | 'pending' | 'active' | 'app_offline_grace' | 'cli_offline_grace' | 'ended' | 'expired';
 
 interface PendingRequest {
@@ -112,7 +113,7 @@ interface ConnectionContextType {
   capabilities: Capabilities | null;
   error: string | null;
   isReconnecting: boolean;
-  interactionBlockReason: 'offline' | 'reconnecting' | null;
+  interactionBlockReason: InteractionBlockReason | null;
   trackedProxyPorts: number[];
   discoveredProxyPorts: number[];
   pocketServer: string | null;
@@ -325,7 +326,7 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isReconnecting, setIsReconnecting] = useState(false);
-  const [interactionBlockReason, setInteractionBlockReason] = useState<'offline' | 'reconnecting' | null>(null);
+  const [interactionBlockReason, setInteractionBlockReason] = useState<InteractionBlockReason | null>(null);
   const [trackedProxyPorts, setTrackedProxyPorts] = useState<number[]>([]);
   const [discoveredProxyPorts, setDiscoveredProxyPorts] = useState<number[]>([]);
 
@@ -632,20 +633,26 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
     });
   }, [generateId]);
 
+  const expirePocket = useCallback((transport: PocketTransport, error: PocketError) => {
+    if (pocketTransport.current !== transport) return;
+    pocketTransport.current = null;
+    transport.close();
+    setReconnectUiState(null);
+    setSessionState('expired');
+    setStatus('error');
+    setError(pocketError(error));
+  }, [setReconnectUiState]);
+
   const sendControl = useCallback(async (ns: string, action: string, payload?: Record<string, unknown>, timeoutMs?: number) => {
     const transport = pocketTransport.current;
     if (!transport) return sendMessageV2(ns, action, payload, timeoutMs);
     try {
       return await transport.dispatch(generateId(), ns, action, payload);
     } catch (error) {
-      if (transport === pocketTransport.current && error instanceof PocketError && error.status === 401) {
-        setSessionState('expired');
-        setStatus('error');
-        setError(pocketError(error));
-      }
+      if (error instanceof PocketError && error.status === 401) expirePocket(transport, error);
       throw error;
     }
-  }, [generateId, sendMessageV2]);
+  }, [expirePocket, generateId, sendMessageV2]);
 
   sendControlRef.current = sendControl;
 
@@ -1605,6 +1612,56 @@ export function ConnectionProvider({ children }: { children: React.ReactNode }) 
       throw lastError;
     }
   }, [activatePocket, claimReattach, cleanupSockets, connectToGatewayV2]);
+
+  useEffect(() => {
+    const transport = pocketTransport.current;
+    if (!pocketServer || !transport || sessionState !== 'active') return;
+
+    let probe: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    // AppState.currentState may lag the event delivered on foregrounding.
+    let appState = AppState.currentState;
+    const pause = () => {
+      clearTimeout(timer);
+      probe?.abort();
+      probe = undefined;
+    };
+    const check = async () => {
+      if (probe || appState !== 'active' || pocketTransport.current !== transport) return;
+      const current = new AbortController();
+      probe = current;
+      const isCurrent = () => probe === current && pocketTransport.current === transport;
+      let reason: InteractionBlockReason | null = null;
+      try {
+        const { connection } = await pocketRequest<{ connection: string }>(transport.session, 'status', undefined, current.signal, 4_000);
+        if (connection !== 'connected') reason = 'codex-unreachable';
+      } catch (error) {
+        if (!isCurrent()) return;
+        if (error instanceof PocketError && error.status === 401) {
+          expirePocket(transport, error);
+          return;
+        }
+        reason = 'pocket-unreachable';
+      }
+      if (!isCurrent()) return;
+      probe = undefined;
+      failures = reason === null ? 0 : Math.min(failures + 1, 4);
+      setInteractionBlockReason(reason);
+      setIsReconnecting(reason !== null);
+      setStatus(reason === null ? 'connected' : 'connecting');
+      if (reason === null) setError(null);
+      timer = setTimeout(check, reason === null ? 3_000 : Math.min(1_000 * 2 ** (failures - 1), 8_000));
+    };
+
+    const subscription = AppState.addEventListener('change', next => {
+      appState = next;
+      pause();
+      if (next === 'active') void check();
+    });
+    void check();
+    return () => { pause(); subscription.remove(); };
+  }, [connectionEpoch, expirePocket, pocketServer, sessionState]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {

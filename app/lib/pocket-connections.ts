@@ -39,8 +39,9 @@ export function pocketConnectionLabel(connection: PocketConnection): string {
 }
 
 export function pocketSessionStatus(thread: PocketThread): PocketSessionStatus {
-  if (thread.latestTurn?.status === 'inProgress' || thread.status.type === 'active') return 'running';
-  if (thread.latestTurn?.status === 'failed' || thread.status.type === 'systemError') return 'error';
+  const turnStatus = thread.latestTurn?.status;
+  if (turnStatus ? turnStatus === 'failed' : thread.status.type === 'systemError') return 'error';
+  if (turnStatus ? turnStatus === 'inProgress' : thread.status.type === 'active') return 'running';
   return 'completed';
 }
 

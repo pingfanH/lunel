@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { useConnection, Message } from '../contexts/ConnectionContext';
+import type { PocketThread } from '../lib/pocket-api';
 import type { AiBackend, AIEvent, AISession, AIMessage, AIAgent, AIProvider, ModelRef, PermissionResponse, AIFileAttachment, CodexPromptOptions, CodexCommand, CodexGoal, CodexSkill } from '../plugins/core/ai/types';
 
 export class PromptOutcomeUnknownError extends Error {
@@ -87,12 +88,16 @@ export function useAI(events?: AIEvents) {
     return { ...(response.payload.session as AISession), backend };
   }, [sendControl]);
 
-  const getMessages = useCallback(async (sessionId: string, backend: AiBackend = 'opencode'): Promise<AIMessage[]> => {
+  const getMessageSnapshot = useCallback(async (sessionId: string, backend: AiBackend = 'opencode') => {
     // Use data channel — message payloads can exceed the 64KB control channel limit
     const response = await sendData('ai', 'getMessages', { id: sessionId, backend });
     if (!response.ok) throw new Error(response.error?.message || 'Failed to get messages');
-    return response.payload.messages as AIMessage[];
+    return response.payload as { messages: AIMessage[]; pocketThread?: PocketThread };
   }, [sendData]);
+
+  const getMessages = useCallback(async (sessionId: string, backend: AiBackend = 'opencode'): Promise<AIMessage[]> => (
+    (await getMessageSnapshot(sessionId, backend)).messages
+  ), [getMessageSnapshot]);
 
   const getStatuses = useCallback(async (backend: AiBackend = 'opencode'): Promise<Record<string, unknown>> => {
     const response = await sendControl('ai', 'statuses', { backend });
@@ -145,8 +150,8 @@ export function useAI(events?: AIEvents) {
     return response.payload as { goal?: CodexGoal | null; cleared?: boolean; session?: AISession };
   }, [sendData]);
 
-  const abort = useCallback(async (sessionId: string, backend: AiBackend = 'opencode'): Promise<void> => {
-    const response = await sendControl('ai', 'abort', { sessionId, backend });
+  const abort = useCallback(async (sessionId: string, backend: AiBackend = 'opencode', turnId?: string): Promise<void> => {
+    const response = await sendControl('ai', 'abort', { sessionId, backend, ...(turnId && { turnId }) });
     if (!response.ok) throw new Error(response.error?.message || 'Failed to abort');
   }, [sendControl]);
 
@@ -221,6 +226,7 @@ export function useAI(events?: AIEvents) {
     deleteSession,
     renameSession,
     getMessages,
+    getMessageSnapshot,
     getStatuses,
     sendPrompt,
     getPromptSubmission,

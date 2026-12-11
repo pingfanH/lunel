@@ -360,12 +360,7 @@ export default function DrawerContent(props: DrawerContentComponentProps) {
                 ...session,
                 title: live.title || session.title,
                 cwd: live.cwd || session.cwd,
-                // The server list is the source of truth for every host,
-                // including unopened threads.  Local events only need to
-                // override it while a turn is active or has failed.
-                status: live.status === 'running' || live.status === 'error'
-                  ? live.status
-                  : session.status,
+                // A stale tab must not override confirmed server status.
               } satisfies SessionItem;
             })
             .filter((session, index, items) =>

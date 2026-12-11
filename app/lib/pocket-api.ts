@@ -45,6 +45,7 @@ export interface PocketHistory {
   thread: PocketThread;
   blocked: boolean;
   question: { itemId: string; turnId: string } | null;
+  activeCompaction?: { turnId: string; itemId: string; startedAtMs?: number };
 }
 export interface PocketThreads {
   data: PocketThread[];
@@ -121,28 +122,39 @@ export async function pocketRequest<T>(
   timeoutMs = 25_000,
 ): Promise<T> {
   const controller = new AbortController();
-  const abort = () => controller.abort();
+  let rejectAbort!: (error: Error) => void;
+  const interrupted = new Promise<never>((_, reject) => { rejectAbort = reject; });
+  const abort = () => {
+    // The native fetch (or body read) can take longer to settle after abort.
+    rejectAbort(Object.assign(new Error('Pocket request interrupted'), { name: 'AbortError' }));
+    controller.abort();
+  };
   const timer = setTimeout(abort, timeoutMs);
   signal?.addEventListener('abort', abort);
   if (signal?.aborted) abort();
   try {
-    const url = endpoint(connection.origin, path);
-    const response = await fetch(url, {
-      method: body === undefined ? 'GET' : 'POST',
-      credentials: 'omit',
-      redirect: 'error',
-      headers: {
-        'X-Pocket-Client': 'lunel-android',
-        ...(connection.token && { Authorization: 'Bearer ' + connection.token }),
-        ...(body !== undefined && { 'Content-Type': 'application/json' }),
-      },
-      ...(body !== undefined && { body: JSON.stringify(body) }),
-      signal: controller.signal,
-    });
-    if (response.url && response.url !== url) throw new Error('Pocket 地址返回了重定向。');
-    const result = await response.json();
-    if (!response.ok) throw new PocketError(result?.message || 'Pocket 请求失败。', response.status, typeof result?.error === 'string' ? result.error : undefined);
-    return result as T;
+    return await Promise.race([interrupted, (async () => {
+      if (controller.signal.aborted) return interrupted;
+      const url = endpoint(connection.origin, path);
+      const response = await fetch(url, {
+        method: body === undefined ? 'GET' : 'POST',
+        credentials: 'omit',
+        redirect: 'error',
+        headers: {
+          'X-Pocket-Client': 'lunel-android',
+          ...(connection.token && { Authorization: 'Bearer ' + connection.token }),
+          ...(body !== undefined && { 'Content-Type': 'application/json' }),
+        },
+        ...(body !== undefined && { body: JSON.stringify(body) }),
+        signal: controller.signal,
+      });
+      if (response.url && response.url !== url) throw new Error('Pocket 地址返回了重定向。');
+      // A revoked credential must be recognized even if the body cannot be read.
+      if (response.status === 401) throw new PocketError('Session expired. Pair this device again.', 401);
+      const result = await response.json();
+      if (!response.ok) throw new PocketError(result?.message || 'Pocket 请求失败。', response.status, typeof result?.error === 'string' ? result.error : undefined);
+      return result as T;
+    })()]);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);

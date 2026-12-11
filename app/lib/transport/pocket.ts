@@ -1,7 +1,7 @@
 import { randomUUID } from 'expo-crypto';
 import type { Message, Response } from '@/contexts/ConnectionContext';
 import type { AIFileAttachment, AIMessage, AIPart, AIQuestion, AIProvider, AISession, CodexPromptOptions, CodexSkill, ModelRef } from '@/plugins/core/ai/types';
-import { pocketThreadSession as asSession } from '../pocket-connections';
+import { pocketSessionStatus, pocketThreadSession as asSession } from '../pocket-connections';
 import {
   activeTurn, PocketError, pocketError, pocketImage, pocketRequest, threadPath, uncertainWrite,
   type PocketCreation, type PocketEntry, type PocketHistory, type PocketModel, type PocketSession, type PocketSubmission, type PocketTurnOptions,
@@ -84,7 +84,7 @@ function asActivity(item: Record<string, unknown>, id: string): AIPart | undefin
       text = activityPreview(item.review);
       break;
     case "contextCompaction":
-      break;
+      return { id, type: "activity", activityKind: type, state: "completed" };
     default:
       text = activityPreview(item);
       break;
@@ -102,8 +102,25 @@ function asActivity(item: Record<string, unknown>, id: string): AIPart | undefin
 
 function asMessages(entries: PocketEntry[], session: PocketSession, head?: PocketHistory): AIMessage[] {
   const messages: AIMessage[] = [];
+  const latest = head?.thread.latestTurn;
   for (const { item, turnId } of entries) {
     const id = item.id;
+    if (item.type === 'turnStopped') {
+      const stoppedId = 'pocket-stopped-' + turnId;
+      messages.push({ id: stoppedId, role: 'assistant', metadata: { pocketStoppedTurnId: turnId }, parts: [{
+        id: stoppedId, type: 'activity', activityKind: 'turnStopped', state: 'completed',
+      }] });
+      continue;
+    }
+    if (item.type === 'turnFailure') {
+      const failureId = 'pocket-failure-' + turnId;
+      messages.push({ id: failureId, role: 'assistant', parts: [{
+        id: failureId, type: 'activity', activityKind: 'turnFailed', state: 'error',
+        text: typeof item.text === 'string' ? item.text : undefined,
+        currentFailure: latest?.id === turnId && latest.status === 'failed',
+      }] });
+      continue;
+    }
     if (item.type === 'userMessage') {
       const parts: AIPart[] = [];
       const contents = Array.isArray(item.content) ? item.content : [];
@@ -153,19 +170,22 @@ function asMessages(entries: PocketEntry[], session: PocketSession, head?: Pocke
     if (previous?.id.startsWith(messageId + '-')) previous.parts.push(part);
     else messages.push({ id: messageId + '-' + id, role: 'assistant', parts: [part] });
   }
-  const latest = head?.thread.latestTurn;
-  if (latest?.status === 'failed' || head?.blocked) {
-    const id = `pocket-state-${latest?.id ?? 'current'}-${latest?.status ?? 'blocked'}`;
-    const part: AIPart = head?.blocked ? {
+  const compacting = head?.activeCompaction;
+  if (compacting) {
+    // Keep live status out of the cached history and out of message part merges.
+    const id = 'pocket-compacting-' + compacting.turnId + '-' + compacting.itemId;
+    messages.push({ id, role: 'assistant', parts: [{
+      id, type: 'activity', activityKind: 'contextCompaction', state: 'running',
+      ...(compacting.startedAtMs !== undefined && { time: { start: compacting.startedAtMs } }),
+    }] });
+  }
+  if (head?.blocked) {
+    const id = 'pocket-approval-' + (latest?.id ?? 'current');
+    const part: AIPart = {
       id, type: 'activity', activityKind: 'waitingApproval', state: 'running',
       text: 'Codex 正在等待你在电脑端确认操作',
-    } : {
-      id, type: 'activity', activityKind: 'turnFailed', state: 'error',
-      text: latest?.error || 'Codex 本轮执行失败',
     };
-    const last = messages.at(-1);
-    if (last?.role === 'assistant') last.parts.push(part);
-    else messages.push({ id: 'pocket-state-' + (latest?.id ?? 'current'), role: 'assistant', parts: [part] });
+    messages.push({ id, role: 'assistant', parts: [part] });
   }
   return messages;
 }
@@ -173,6 +193,28 @@ function asMessages(entries: PocketEntry[], session: PocketSession, head?: Pocke
 interface CachedHistory {
   head: PocketHistory;
   entries: PocketEntry[];
+}
+
+interface HistoryBackfill {
+  anchor: string;
+  cursor: string;
+  remaining: number;
+  running?: boolean;
+}
+
+const entryKey = (entry: PocketEntry) => entry.turnId + '/' + entry.item.id;
+
+// Replace the overlapping window; retain older rows already on the device.
+function mergeHistory(older: PocketEntry[], window: PocketEntry[]) {
+  const positions = new Map(older.map((entry, index) => [entryKey(entry), index]));
+  const first = window.find(entry => positions.has(entryKey(entry)));
+  const prefix = first ? older.slice(0, positions.get(entryKey(first))!) : older;
+  const merged = new Map(prefix.map(entry => [entryKey(entry), entry]));
+  for (const entry of window) {
+    merged.delete(entryKey(entry));
+    merged.set(entryKey(entry), entry);
+  }
+  return [...merged.values()];
 }
 
 interface PendingSubmission {
@@ -193,11 +235,17 @@ type TerminalUpdate = {
   code?: number;
 };
 
+type PendingTerminalScroll = {
+  payload: Record<string, unknown>;
+  request?: Promise<Record<string, unknown>>;
+};
+
 export class PocketTransport {
   private readonly abortController = new AbortController();
   private readonly threads = new Map<string, PocketThread>();
   private readonly transcripts = new Map<string, CachedHistory>();
   private readonly reading = new Map<string, Promise<CachedHistory>>();
+  private readonly backfills = new Map<string, HistoryBackfill>();
   private readonly submissions = new Map<string, PendingSubmission>();
   private readonly creations = new Map<string, {
     input: { clientRequestId: string; directory: string; text: string };
@@ -209,6 +257,7 @@ export class PocketTransport {
   private pollingTerminal = false;
   private readonly terminalVersions = new Map<string, number>();
   private readonly terminalWrites = new Map<string, Promise<unknown>>();
+  private readonly pendingTerminalScrolls = new Map<string, PendingTerminalScroll>();
   private questionIds = new Map<string, string>();
 
   constructor(
@@ -230,8 +279,27 @@ export class PocketTransport {
 
   writeTerminal(action: string, payload: Record<string, unknown>) {
     const id = String(payload.terminalId ?? '');
+    const pending = this.pendingTerminalScrolls.get(id);
+    if (action === 'scroll' && pending?.request) {
+      pending.payload = payload;
+      return pending.request;
+    }
+    // Coalesce only adjacent scrolls that have not started. Input and other
+    // operations are barriers, so a return to the bottom stays before a write.
+    const entry: PendingTerminalScroll | undefined = action === 'scroll' ? { payload } : undefined;
+    if (entry) this.pendingTerminalScrolls.set(id, entry);
+    else this.pendingTerminalScrolls.delete(id);
     const previous = this.terminalWrites.get(id);
-    const request = (previous ?? Promise.resolve()).catch(() => {}).then(() => this.workspace('terminal', action, payload));
+    const request = (previous ?? Promise.resolve()).catch(() => {}).then(async () => {
+      if (entry && this.pendingTerminalScrolls.get(id) === entry) this.pendingTerminalScrolls.delete(id);
+      const result = await this.workspace('terminal', action, entry?.payload ?? payload);
+      if (entry && this.terminalVersions.has(id) && !this.pollingTerminal) {
+        clearTimeout(this.terminalTimer);
+        this.terminalTimer = setTimeout(() => void this.pollTerminals(), 0);
+      }
+      return result;
+    });
+    if (entry) entry.request = request;
     this.terminalWrites.set(id, request);
     void request.finally(() => {
       if (this.terminalWrites.get(id) === request) this.terminalWrites.delete(id);
@@ -345,11 +413,11 @@ export class PocketTransport {
         if (pendingId && history.entries.some(({ item }) => item.type === 'userMessage' && item.clientId === pendingId)) {
           this.submissions.delete(id);
         }
-        return { messages: asMessages(history.entries, this.session, history.head) };
+        return { messages: asMessages(history.entries, this.session, history.head), pocketThread: history.head.thread };
       }
       case 'statuses': return {
         statuses: Object.fromEntries([...this.transcripts].map(([id, { head }]) => [
-          id, { type: activeTurn(head.thread) ? 'busy' : 'idle' },
+          id, { type: pocketSessionStatus(head.thread) },
         ])),
       };
       case 'codexSkills': {
@@ -398,8 +466,8 @@ export class PocketTransport {
         return {};
       }
       case 'abort': {
-        const turnId = activeTurn((await this.history(id)).head.thread);
-        if (turnId) await this.request(threadPath(id, 'interrupt'), { turnId });
+        if (typeof input.turnId !== 'string' || !input.turnId) throw new Error('没有可停止的回复，请刷新会话。');
+        await this.request(threadPath(id, 'interrupt'), { turnId: input.turnId });
         return {};
       }
       default: throw new Error('此操作在 Pocket 连接中不可用。');
@@ -508,19 +576,60 @@ export class PocketTransport {
       } });
     }
     this.selectedDirectory = head.thread.cwd;
-    let older = this.transcripts.get(id)?.entries ?? [];
-    if (!this.transcripts.has(id)) {
-      let cursor = head.nextCursor;
-      for (let i = 0; cursor && i < 3; i++) {
-        const page = await this.request<PocketHistory>(path + '?cursor=' + encodeURIComponent(cursor));
-        older = [...page.data, ...older];
-        cursor = page.nextCursor;
-      }
+    const previousHistory = this.transcripts.get(id);
+    const older = previousHistory?.entries ?? [];
+    const previousKeys = new Set(older.map(entryKey));
+    const currentEntries = [...head.data];
+    const latest = head.thread.latestTurn;
+    if (latest?.status === 'failed' && !currentEntries.some(entry => entry.turnId === latest.id && entry.item.type === 'turnFailure')) {
+      // Older Pocket releases only expose the current failure on the turn header.
+      currentEntries.push({ turnId: latest.id, item: { id: 'pocket:turn-failure', type: 'turnFailure', text: latest.error } });
     }
-    const entries = [...new Map([...older, ...head.data].map(entry => [entry.turnId + '/' + entry.item.id, entry])).values()];
-    const current = { head, entries };
+    if (latest?.status === 'interrupted' && !currentEntries.some(entry => entry.turnId === latest.id && entry.item.type === 'turnStopped')) {
+      currentEntries.push({ turnId: latest.id, item: { id: 'pocket:turn-stopped', type: 'turnStopped' } });
+    }
+    const current = { head, entries: mergeHistory(older, currentEntries) };
     this.transcripts.set(id, current);
+    // A long reply can move the entire window, even within the same turn.
+    // Publish the head immediately; a slow or failed older page must not delay it.
+    if (head.nextCursor && head.data.length && !head.data.some(entry => previousKeys.has(entryKey(entry)))) {
+      this.backfills.set(id, { cursor: head.nextCursor, anchor: entryKey(head.data[0]), remaining: 3 });
+    }
+    const backfill = this.backfills.get(id);
+    if (backfill && !backfill.running) void this.backfillHistory(id, path, backfill);
     return current;
+  }
+
+  private async backfillHistory(id: string, path: string, job: HistoryBackfill) {
+    job.running = true;
+    try {
+      while (job.remaining > 0) {
+        const page = await this.request<PocketHistory>(path + '?cursor=' + encodeURIComponent(job.cursor));
+        if (this.backfills.get(id) !== job) return;
+        const latest = this.transcripts.get(id)!;
+        const index = latest.entries.findIndex(entry => entryKey(entry) === job.anchor);
+        if (index < 0 || !page.data.length) break;
+        const prefix = latest.entries.slice(0, index);
+        const suffix = latest.entries.slice(index);
+        const suffixKeys = new Set(suffix.map(entryKey));
+        const earlier = page.data.filter(entry => !suffixKeys.has(entryKey(entry)));
+        if (!earlier.length) break;
+        const prefixKeys = new Set(prefix.map(entryKey));
+        this.transcripts.set(id, {
+          head: latest.head,
+          entries: [...mergeHistory(prefix, earlier), ...suffix],
+        });
+        if (!page.nextCursor || page.nextCursor === job.cursor || earlier.some(entry => prefixKeys.has(entryKey(entry)))) break;
+        job.cursor = page.nextCursor;
+        job.anchor = entryKey(earlier[0]);
+        job.remaining--;
+      }
+      this.backfills.delete(id);
+    } catch {
+      // Retry the missing page on the next head refresh, without discarding it.
+    } finally {
+      job.running = false;
+    }
   }
 
   private create(cwd?: string): Promise<AISession> {

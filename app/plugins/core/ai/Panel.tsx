@@ -50,7 +50,7 @@ import {
   View,
 } from "react-native";
 import { notifyAgentEvent } from "@/lib/notifications";
-import { consumePendingPocketSession, pocketConnectionLabel } from "@/lib/pocket-connections";
+import { consumePendingPocketSession, pocketConnectionLabel, pocketSessionStatus } from "@/lib/pocket-connections";
 import { Gesture, GestureDetector, GestureHandlerRootView, ScrollView, TouchableOpacity } from "react-native-gesture-handler";
 import { FlashList, type FlashListRef } from "@shopify/flash-list";
 import Animated, {
@@ -135,6 +135,20 @@ type MessageListItem =
   | { type: "thinking"; id: string; label: string };
 
 type ComposerSheet = "configure" | "tune" | "popover" | null;
+
+type MessageSelectionAnchor = { messageId: string; partId?: string };
+
+function matchesMessageAnchor(message: AIMessage, anchor: MessageSelectionAnchor) {
+  // Prepending older activity can change the first item of a grouped bubble.
+  return message.id === anchor.messageId || (!!anchor.partId && message.parts?.some(part => part.id === anchor.partId));
+}
+
+function messageText(message: AIMessage) {
+  return (message.parts || [])
+    .filter(part => part?.type === "text" && typeof part.text === "string")
+    .map(part => part.text)
+    .join("\n");
+}
 
 const BUTTON_LABEL_MAX_CHARS = 12;
 
@@ -795,27 +809,27 @@ function ActivityPartView({ part }: { part: AIPart }) {
   const [expanded, setExpanded] = useState(false);
   const kind = String(part.activityKind || "").toLowerCase();
   const title = deriveActivityLabelFromPart(part) || i18n.t('aiPanel.activityWorking');
-  const text = typeof part.text === "string" ? part.text.trim() : "";
+  const text = typeof part.text === "string" ? part.text : "";
   const hasDetails = Boolean(text || part.output || part.input);
   const state = part.state || "completed";
   const stateColor = state === "error" ? colors.git.deleted : state === "running" ? colors.accent.default : colors.fg.subtle;
-  const isSpecial = kind === "retry" || kind === "turnfailed" || kind === "waitingapproval";
+  const isSpecial = kind === "retry" || kind === "turnfailed" || kind === "turnstopped" || kind === "waitingapproval";
   const preview = text.length > 160 ? `${text.slice(0, 157)}...` : text;
 
   const detailText = useMemo(() => {
     const values: string[] = [];
-    if (preview) values.push(preview);
+    if (text) values.push(text);
     for (const [label, value] of [["Input", part.input], ["Output", part.output]] as const) {
       if (value === undefined) continue;
       try {
         const rendered = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-        if (rendered && rendered !== preview) values.push(`${label}\n${rendered}`);
+        if (rendered && rendered !== text) values.push(`${label}\n${rendered}`);
       } catch {
         // Circular or binary payloads are not useful in the activity row.
       }
     }
     return values.join("\n\n");
-  }, [part.input, part.output, preview]);
+  }, [part.input, part.output, text]);
 
   return (
     <View style={styles.activityContainer}>
@@ -835,7 +849,7 @@ function ActivityPartView({ part }: { part: AIPart }) {
             {title}
           </Text>
           {preview && isSpecial ? (
-            <Text numberOfLines={expanded ? undefined : 2} selectable style={[styles.activityPreview, {
+            <Text numberOfLines={2} style={[styles.activityPreview, {
               color: colors.fg.subtle, fontFamily: fonts.sans.regular,
             }]}>
               {preview}
@@ -1035,7 +1049,7 @@ function deriveActivityLabelFromPart(part: AIPart): string | null {
     const kind = String(part.activityKind || "").toLowerCase();
     const labels: Record<string, string> = {
       retry: i18n.t('aiPanel.activityRetry'),
-      contextcompaction: i18n.t('aiPanel.activityCompacting'),
+      contextcompaction: i18n.t(part.state === 'completed' ? 'aiPanel.activityCompacted' : 'aiPanel.activityCompacting'),
       websearch: i18n.t('aiPanel.activityWebSearch'),
       mcptoolcall: i18n.t('aiPanel.activityCallingMcp'),
       dynamictoolcall: i18n.t('aiPanel.activityCallingTool'),
@@ -1050,6 +1064,7 @@ function deriveActivityLabelFromPart(part: AIPart): string | null {
       hookprompt: i18n.t('aiPanel.activityHook'),
       waitingapproval: i18n.t('aiPanel.activityWaitingApproval'),
       turnfailed: i18n.t('aiPanel.activityError'),
+      turnstopped: i18n.t('aiPanel.activityStopped'),
     };
     return labels[kind] ?? (part.title as string | undefined) ?? i18n.t('aiPanel.activityWorking');
   }
@@ -1573,10 +1588,7 @@ function MessageBubble({
   const displayItems = useMemo(() => buildMessageDisplayItems(parts), [parts]);
 
   const handleCopy = async () => {
-    const text = parts
-      .filter((p) => p.type === "text")
-      .map((p) => (p.text as string) || "")
-      .join("\n");
+    const text = messageText(message);
     if (text) await Clipboard.setStringAsync(text);
   };
 
@@ -2897,6 +2909,8 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     Record<string, "running" | "completed" | "error">
   >({});
   const sessionStatusesRef = useRef<Record<string, "running" | "completed" | "error">>({});
+  const [pocketActiveTurns, setPocketActiveTurns] = useState<Record<string, string>>({});
+  const observedPocketTurns = useRef(new Map<string, Set<string>>());
   const [stoppingBySession, setStoppingBySession] = useState<Record<string, true>>({});
   const [pendingPermission, setPendingPermission] = useState<AIPermission | null>(null);
   const [pendingQuestion, setPendingQuestion] = useState<AIQuestion | null>(null);
@@ -2950,6 +2964,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [errorMessages, setErrorMessages] = useState<Record<string, string[]>>({});
   const [showDetailedView, setShowDetailedView] = useState(false);
+  const [messageSelection, setMessageSelection] = useState<{ start?: MessageSelectionAnchor; end?: MessageSelectionAnchor } | null>(null);
   const [sessionActivityLabels, setSessionActivityLabels] = useState<Record<string, string>>({});
   const inputHeightSV = useSharedValue(52);
   const voiceLayerOpacitySV = useSharedValue(0);
@@ -2985,7 +3000,6 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   // from background or the user returns to a cached tab.
   const messageSyncVersionRef = useRef<Record<string, number>>({});
   const previousDrawerStatusRef = useRef(drawerStatus);
-  const pocketRefreshFailuresRef = useRef<Record<string, number>>({});
   const generalRefreshFailuresRef = useRef<Record<string, number>>({});
   const deletedSessionKeysRef = useRef<Set<string>>(new Set());
   const clearScheduledScroll = useCallback(() => {
@@ -3045,12 +3059,12 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   const { setConversationScope } = usePlugins();
   const conversationTitle = activeTab?.sessionId ? activeTab.title : t("aiPanel.newSessionTitle");
   useEffect(() => {
-    setConversationScope(status === "connected" ? {
+    setConversationScope(status === "connected" || (pocketServer && sessionState === "active") ? {
       key: draftKey, host: draftScope, threadId: activeSessionId,
       workspaceThreadId: pocketServer ? activeSessionId ?? pocketWorkspaceId : undefined,
       title: conversationTitle,
     } : null);
-  }, [activeSessionId, conversationTitle, draftKey, draftScope, pocketServer, pocketWorkspaceId, setConversationScope, status]);
+  }, [activeSessionId, conversationTitle, draftKey, draftScope, pocketServer, pocketWorkspaceId, setConversationScope, sessionState, status]);
   useEffect(() => () => setConversationScope(null), [setConversationScope]);
   const drafts = useComposerDrafts();
   const { text: inputText, cwd: draftDirectory, attachments: pendingAttachments, taggedFiles, skills: selectedSkills } = getComposerDraft(draftKey);
@@ -3073,8 +3087,9 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   const unconfirmedPrompt = localPromptAttempts.find(attempt =>
     attempt.bucketId === activeSessionId && attempt.message.metadata?.localStatus === "outcome-unknown"
   );
-  const canSendPrompt = drafts !== null && hasComposerContent && !unconfirmedPrompt;
-  const showsStopAction = isActiveSessionStreaming && !canSendPrompt;
+  const pocketAvailable = !pocketServer || status === "connected";
+  const canSendPrompt = drafts !== null && hasComposerContent && !unconfirmedPrompt && pocketAvailable;
+  const showsStopAction = isActiveSessionStreaming && !hasComposerContent && (!pocketServer || !!(activeSessionId && pocketActiveTurns[activeSessionId]));
   let sendBackground = colors.bg.base;
   if (isChatSkin && (showsStopAction || canSendPrompt)) sendBackground = CHAT_SKIN_SEND_COLOR;
   else if (showsStopAction) sendBackground = "transparent";
@@ -3166,12 +3181,13 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   const setSessionStatus = useCallback((
     sessionId: string,
     status: "running" | "completed" | "error",
+    authoritative = false,
   ) => {
     if (!sessionId) return;
     // A failed Codex turn emits turn/failed, session.idle and session.error in
     // that order. Keep the error until the next turn starts.
     if (
-      status === "completed"
+      !authoritative && status === "completed"
       && sessionStatusesRef.current[sessionId] === "error"
       && streamingBySessionRef.current[sessionId] !== true
     ) {
@@ -3795,9 +3811,46 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         beforeRoles: beforeMessages.map((message) => message.role),
       });
       if (!background) setLoadingSessionId(sessionId);
-      const msgs = await ai.getMessages(sessionId, backend);
-      if (!Array.isArray(msgs)) return;
-      const incoming = msgs as AIMessage[];
+      const { messages: incoming, pocketThread } = await ai.getMessageSnapshot(sessionId, backend);
+      if (!Array.isArray(incoming) || messageSyncVersionRef.current[sessionId] !== version) return;
+      if (pocketThread) {
+        const latestTurn = pocketThread.latestTurn;
+        const activeTurnId = latestTurn?.status === "inProgress" ? latestTurn.id : undefined;
+        const observed = observedPocketTurns.current.get(sessionId) ?? new Set<string>();
+        for (const message of incoming) {
+          const stoppedTurnId = message.metadata?.pocketStoppedTurnId;
+          if (typeof stoppedTurnId === "string" && observed.delete(stoppedTurnId) && settings.agentNotificationsEnabled) {
+            void notifyAgentEvent({
+              key: stoppedTurnId, sessionId, event: "stopped",
+              title: i18n.t('aiPanel.activityStopped'), body: pocketThread.name || pocketThread.preview || sessionId,
+              soundEnabled: settings.agentNotificationSoundEnabled,
+            }).catch(() => {});
+          }
+        }
+        // A newer turn header can become visible before the earlier turn's
+        // final state is readable. Keep recently observed IDs until reconciled.
+        if (activeTurnId) observed.add(activeTurnId);
+        if (latestTurn && latestTurn.status !== "inProgress") observed.delete(latestTurn.id);
+        if (observed.size > 16) observed.delete(observed.values().next().value!);
+        if (observed.size) observedPocketTurns.current.set(sessionId, observed);
+        else observedPocketTurns.current.delete(sessionId);
+        setPocketActiveTurns(prev => {
+          if (prev[sessionId] === activeTurnId) return prev;
+          const next = { ...prev };
+          if (activeTurnId) next[sessionId] = activeTurnId;
+          else delete next[sessionId];
+          return next;
+        });
+        const state = pocketSessionStatus(pocketThread);
+        setSessionStatus(sessionId, state, true);
+        setStreamingBySession(prev => {
+          if (state === "running") return prev[sessionId] ? prev : { ...prev, [sessionId]: true };
+          if (!prev[sessionId]) return prev;
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+      }
       logger.info("ai-panel", "refresh session messages fetched", {
         sessionId,
         backend,
@@ -3810,7 +3863,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
       logLoadedChatState("refresh-fetch", sessionId, backend, incoming);
       setMessagesMap((prev) => {
         if (messageSyncVersionRef.current[sessionId] !== version) return prev;
-        const next = backend === "codex"
+        const next = backend === "codex" && !pocketServer
           ? incoming.map((msg) => {
               const existingMsg = (prev[sessionId] || []).find((m) => m.id === msg.id);
               if (!existingMsg) return msg;
@@ -3857,7 +3910,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         backend,
         error: error instanceof Error ? error.message : String(error),
       });
-      if (settings.agentNotificationsEnabled) {
+      if (!pocketServer && settings.agentNotificationsEnabled) {
         const message = error instanceof Error ? error.message : String(error);
         void notifyAgentEvent({
           key: `network:${message}`,
@@ -3869,7 +3922,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         }).catch(() => {});
       }
     }
-  }, [ai, pocketServer, settings.agentNotificationSoundEnabled, settings.agentNotificationsEnabled]);
+  }, [ai, pocketServer, setSessionStatus, settings.agentNotificationSoundEnabled, settings.agentNotificationsEnabled]);
 
   const refreshSessionStatus = useCallback(async (sessionId: string, backend: AiBackend) => {
     try {
@@ -3927,10 +3980,12 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         if (!options.background) foregroundRequested = true;
         queuedMessageRefreshRef.current.delete(key);
         first = false;
-        await Promise.allSettled([
-          refreshSessionMessagesNow(sessionId, backend, options.force, options.background),
-          refreshSessionStatus(sessionId, backend),
-        ]);
+        const messages = refreshSessionMessagesNow(sessionId, backend, options.force, options.background);
+        if (pocketServer) {
+          await messages;
+        } else {
+          await Promise.allSettled([messages, refreshSessionStatus(sessionId, backend)]);
+        }
       }
     })().finally(() => {
       if (messageRefreshInFlightRef.current.get(key) === run) {
@@ -3941,7 +3996,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     });
     messageRefreshInFlightRef.current.set(key, run);
     return run;
-  }, [refreshSessionMessagesNow, refreshSessionStatus]);
+  }, [pocketServer, refreshSessionMessagesNow, refreshSessionStatus]);
 
   const notifyHistoryState = useCallback((sessionId: string, messages: AIMessage[]) => {
     if (!settings.agentNotificationsEnabled || !pocketServer) return;
@@ -3949,6 +4004,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     for (const activity of messages.flatMap(message => message.parts || []).filter(part => part.type === "activity")) {
       const kind = String(activity.activityKind || "").toLowerCase();
       if (kind !== "retry" && kind !== "waitingapproval" && kind !== "turnfailed") continue;
+      if (kind === "turnfailed" && activity.currentFailure !== true) continue;
       const key = String(activity.id || `${kind}:${activity.text || ""}`);
       const event = kind === "retry" ? "retry" : kind === "waitingapproval" ? "blocked" : "error";
       void notifyAgentEvent({
@@ -4048,44 +4104,43 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   }, [activeBackend, pocketServer, status, isActive, activeSessionId]);
 
   useEffect(() => {
-    if (!pocketServer || status !== "connected" || !isActive || !activeSessionId) return;
+    if (!pocketServer || status !== "connected" || !activeSessionId) return;
     let cancelled = false;
+    let refreshing = false;
+    let appState = AppState.currentState;
+    let refreshOnResume = false;
     let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
-      const startedAt = Date.now();
-      if (AppState.currentState === "active") {
-        const previous = messagesMapRef.current[activeSessionId];
+      if (cancelled || refreshing || appState !== "active") return;
+      refreshing = true;
+      try {
         await refreshSessionMessagesRef.current(activeSessionId, "codex", false, true);
-        const current = messagesMapRef.current[activeSessionId];
-        const failed = current === previous && Date.now() - startedAt >= 20_000;
-        pocketRefreshFailuresRef.current[activeSessionId] = failed
-          ? Math.min((pocketRefreshFailuresRef.current[activeSessionId] ?? 0) + 1, 4)
-          : 0;
-      }
-      if (!cancelled) {
-        const failures = pocketRefreshFailuresRef.current[activeSessionId] ?? 0;
-        const delay = failures > 0
+      } finally {
+        refreshing = false;
+        if (cancelled || appState !== "active") return;
+        const failures = generalRefreshFailuresRef.current[activeSessionId] ?? 0;
+        const delay = refreshOnResume ? 0 : failures > 0
           ? Math.min(8000, 2000 * 2 ** (failures - 1))
           : streamingBySessionRef.current[activeSessionId] ? 1300 : 2500;
+        refreshOnResume = false;
         timer = setTimeout(refresh, delay);
       }
     };
-    const resume = () => {
-      if (!cancelled) {
-        clearTimeout(timer);
-        void refresh();
-      }
-    };
-    timer = setTimeout(refresh, 500);
     const subscription = AppState.addEventListener("change", nextState => {
-      if (nextState === "active") resume();
+      appState = nextState;
+      clearTimeout(timer);
+      if (nextState === "active") {
+        if (refreshing) refreshOnResume = true;
+        else void refresh();
+      }
     });
+    void refresh();
     return () => {
       cancelled = true;
       clearTimeout(timer);
       subscription.remove();
     };
-  }, [pocketServer, status, isActive, activeSessionId]);
+  }, [pocketServer, status, activeSessionId]);
 
   useEffect(() => {
     const wasOpen = previousDrawerStatusRef.current === "open";
@@ -4211,6 +4266,40 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     },
     [activeBackend, currentMessages],
   );
+  useEffect(() => setMessageSelection(null), [activeConnectionId, activeMessageBucketId]);
+
+  const selectedMessages = useMemo(() => {
+    if (!messageSelection?.start) return [];
+    const start = renderedMessages.findIndex(message => matchesMessageAnchor(message, messageSelection.start!));
+    const end = messageSelection.end
+      ? renderedMessages.findIndex(message => matchesMessageAnchor(message, messageSelection.end!))
+      : start;
+    if (start < 0 && end < 0) return [];
+    if (start < 0 || end < 0) return [renderedMessages[Math.max(start, end)]];
+    return renderedMessages.slice(Math.min(start, end), Math.max(start, end) + 1);
+  }, [messageSelection, renderedMessages]);
+  const selectedMessageIds = useMemo(() => new Set(selectedMessages.map(message => message.id)), [selectedMessages]);
+  const canCopySelection = selectedMessages.some(message => Boolean(messageText(message)));
+  const selectMessage = useCallback((message: AIMessage) => {
+    const partId = message.parts?.[0]?.id;
+    const anchor = { messageId: message.id, partId: typeof partId === "string" ? partId : undefined };
+    setMessageSelection(previous => {
+      if (!previous) return previous;
+      if (!previous.start || previous.end) return { start: anchor };
+      if (matchesMessageAnchor(message, previous.start)) return {};
+      return { ...previous, end: anchor };
+    });
+  }, []);
+  const copyMessageSelection = async () => {
+    const text = selectedMessages.map(messageText).filter(Boolean).join("\n\n");
+    if (!text) return;
+    try {
+      await Clipboard.setStringAsync(text);
+      setMessageSelection(null);
+    } catch (error) {
+      Alert.alert(t('common.error'), error instanceof Error ? error.message : String(error));
+    }
+  };
   const currentErrors = activeMessageBucketId ? errorMessages[activeMessageBucketId] || [] : [];
   const selectedModelNameFull = modelOptions.find(model => model.id === effectiveModel)?.name
     || (pocketServer && parseModelOptionId(effectiveModel)?.modelID)
@@ -4430,7 +4519,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     // after that. Own the loading state here so a queued background refresh
     // cannot leave this session stuck on the skeleton.
     setLoadingSessionId(sessionId);
-    pocketRefreshFailuresRef.current[sessionId] = 0;
+    generalRefreshFailuresRef.current[sessionId] = 0;
     void refreshSessionMessagesRef.current(sessionId, tab.backend, false, true)
       .catch((err) => {
         const message = err instanceof Error ? err.message : String(err ?? "");
@@ -4498,14 +4587,14 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
       setLoadingSessionId(null);
       return;
     }
-    clearReconnectTransientAiState(tab.sessionId);
+    clearReconnectTransientAiState(tab.sessionId, !!pocketServer);
     try {
       await refreshSessionMessages(tab.sessionId, tab.backend, true);
     } finally {
       clearReconnectTransientAiState(tab.sessionId, true);
       setLoadingSessionId((current) => (current === tab.sessionId ? null : current));
     }
-  }, [clearReconnectTransientAiState, refreshSessionMessages, tabs]);
+  }, [clearReconnectTransientAiState, pocketServer, refreshSessionMessages, tabs]);
 
   const reconnectRefreshAll = useCallback(async () => {
     setIsInitialSessionsLoading(false);
@@ -4809,14 +4898,16 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
       return;
     }
 
+    const turnId = pocketActiveTurns[sessionId];
+    if (pocketServer && (!turnId || !pocketAvailable)) return;
     stoppingSessionIdsRef.current.add(sessionId);
     setSessionStatus(sessionId, "running");
     setStoppingBySession((prev) => ({ ...prev, [sessionId]: true }));
     setStreamingBySession((prev) => ({ ...prev, [sessionId]: true }));
-    setSessionActivityLabels((prev) => ({ ...prev, [sessionId]: "Stopping..." }));
 
     try {
-      await ai.abort(sessionId, backend);
+      await ai.abort(sessionId, backend, pocketServer ? turnId : undefined);
+      if (pocketServer) return; // An accepted request is not a confirmed stop.
       if (backend === "opencode") {
         await refreshSessionMessagesRef.current(sessionId, backend, true);
       }
@@ -4830,8 +4921,9 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to abort session";
-      Alert.alert("Abort Failed", message);
+      Alert.alert(i18n.t('aiPanel.stopFailed'), message);
     } finally {
+      if (pocketServer) void refreshSessionMessagesRef.current(sessionId, backend, false, true);
       stoppingSessionIdsRef.current.delete(sessionId);
       setStoppingBySession((prev) => {
         if (!prev[sessionId]) return prev;
@@ -4840,7 +4932,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         return next;
       });
     }
-  }, [ai, setSessionStatus]);
+  }, [ai, pocketActiveTurns, pocketAvailable, pocketServer, setSessionStatus]);
 
   // Send message / handle slash commands
   const submitMessage = async (draftText: string, attachments: AIFileAttachment[], followUp: boolean) => {
@@ -5511,7 +5603,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
   };
 
   // Build flat list data: messages + errors
-  const activeSessionActivityLabel = activeSessionId
+  const activeSessionActivityLabel = isActiveSessionStopping ? t('aiPanel.activityStopping') : activeSessionId
     ? (sessionActivityLabels[activeSessionId] || t('aiPanel.activityThinking'))
     : t('aiPanel.activityThinking');
 
@@ -5520,7 +5612,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     for (const msg of renderedMessages) {
       items.push({ type: "message", data: msg });
     }
-    const shouldShowThinking = isActiveSessionStreaming;
+    const shouldShowThinking = isActiveSessionStreaming && pocketAvailable;
     if (shouldShowThinking) {
       items.push({ type: "thinking", id: "thinking-indicator", label: activeSessionActivityLabel });
     }
@@ -5528,7 +5620,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
       items.push({ type: "error", data: currentErrors[i], id: `err-${i}` });
     }
     return items;
-  }, [renderedMessages, currentErrors, isActiveSessionStreaming, activeSessionId, activeSessionActivityLabel]);
+  }, [renderedMessages, currentErrors, isActiveSessionStreaming, pocketAvailable, activeSessionActivityLabel]);
 
   // Tab renderer
   const renderAITab = useCallback(
@@ -5567,7 +5659,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
     if (item.type === "thinking") {
       return <ThinkingIndicatorView label={item.label} />;
     }
-    return (
+    const bubble = (
       <MessageBubble
         message={item.data}
         colors={colors}
@@ -5579,7 +5671,25 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         onPermissionReply={handlePermissionReply}
       />
     );
-  }, [colors, fonts, radius, isChatSkin, showDetailedView, pendingPermission, handlePermissionReply]);
+    if (!messageSelection) return bubble;
+    const selected = selectedMessageIds.has(item.data.id);
+    return (
+      <Pressable
+        accessibilityRole="checkbox"
+        accessibilityState={{ checked: selected }}
+        accessibilityLabel={messageText(item.data) || t('aiPanel.messageSelection.attachmentOrActivity')}
+        onPress={() => selectMessage(item.data)}
+        style={[styles.selectionRow, selected && { backgroundColor: colors.accent.default + "1A" }]}
+      >
+        <View style={[styles.selectionCheck, { borderColor: selected ? colors.accent.default : colors.fg.muted }]}>
+          {selected && <Check size={14} color={colors.accent.default} />}
+        </View>
+        <View pointerEvents="none" accessible={false} importantForAccessibility="no-hide-descendants" style={{ flex: 1 }}>
+          {bubble}
+        </View>
+      </Pressable>
+    );
+  }, [colors, fonts, radius, isChatSkin, showDetailedView, pendingPermission, handlePermissionReply, messageSelection, selectedMessageIds, selectMessage, t]);
 
   const handleDetailedViewAction = useCallback(() => {
     setShowDetailedView((prev) => !prev);
@@ -5716,6 +5826,15 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
         shouldOpenOnLongPress={false}
         preferredMenuAnchorPosition="bottom"
         onPressAction={({ nativeEvent }) => {
+          if (nativeEvent.event === "select-messages") {
+            inputRef.current?.blur();
+            Keyboard.dismiss();
+            setShowAttachMenu(false);
+            setSkillsOpen(false);
+            setActiveSheet(null);
+            setMessageSelection(previous => previous ? null : {});
+            return;
+          }
           if (nativeEvent.event === "toggle-detailed-view") {
             handleDetailedViewAction();
             return;
@@ -5725,6 +5844,11 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
           }
         }}
         actions={[
+          ...(renderedMessages.length > 0 ? [{
+            id: "select-messages",
+            title: t('aiPanel.messageSelection.menu'),
+            state: messageSelection ? "on" as const : "off" as const,
+          }] : []),
           {
             id: "toggle-detailed-view",
             title: t('aiPanel.menuToggleView'),
@@ -6003,7 +6127,23 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
             </View>
 
 
+            {messageSelection && (
+              <View style={[styles.selectionBar, { backgroundColor: colors.bg.raised, borderColor: colors.border.main }]}>
+                <Text accessibilityLiveRegion="polite" style={{ flex: 1, color: colors.fg.muted, fontFamily: fonts.sans.medium }}>
+                  {selectedMessages.length
+                    ? t('aiPanel.messageSelection.count', { count: selectedMessages.length })
+                    : t('aiPanel.messageSelection.hint')}
+                </Text>
+                <Pressable accessibilityRole="button" onPress={() => setMessageSelection(null)} style={styles.selectionAction}>
+                  <Text style={{ color: colors.fg.default }}>{t('common.cancel')}</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" disabled={!canCopySelection} onPress={copyMessageSelection} style={styles.selectionAction}>
+                  <Text style={{ color: canCopySelection ? colors.accent.default : colors.fg.disabled }}>{t('aiPanel.messageSelection.copy')}</Text>
+                </Pressable>
+              </View>
+            )}
             {/* Composer */}
+            {!messageSelection && <>
             <LinearGradient
               colors={[colors.bg.base + "1a", colors.bg.base + "ff"]}
               style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: composerBottomOffset + 24 }}
@@ -6304,7 +6444,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
                         },
                       ]}
                       onPress={showsStopAction ? handleStop : sendMessage}
-                      disabled={submittingPrompt || isActiveSessionStopping || (!showsStopAction && !canSendPrompt)}
+                      disabled={!pocketAvailable || submittingPrompt || isActiveSessionStopping || (!showsStopAction && !canSendPrompt)}
                       activeOpacity={0.8}
                     >
                       {showsStopAction
@@ -6324,6 +6464,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
 
             </View>
 
+            </>}
             {showScrollToBottom && hasContent ? (
               <Animated.View
                 entering={ZoomIn.duration(180)}
@@ -6332,7 +6473,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
                   position: "absolute",
                   left: 0,
                   right: 0,
-                  bottom: isVoiceMode ? 68 : composerBottomOffset + 18,
+                  bottom: messageSelection ? 70 : isVoiceMode ? 68 : composerBottomOffset + 18,
                   alignItems: "center",
                   zIndex: 100,
                 }}
@@ -6367,7 +6508,7 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
             ) : null}
 
             {/* Voice Capsule */}
-            {isVoiceMode && (
+            {isVoiceMode && !messageSelection && (
               <View
                 style={{
                   backgroundColor: colors.bg.raised,
@@ -6553,6 +6694,10 @@ export default function AIPanel({ instanceId, isActive, bottomBarHeight }: Plugi
 }
 
 const styles = StyleSheet.create({
+  selectionRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 8, borderRadius: 12, marginVertical: 2 },
+  selectionCheck: { width: 20, height: 20, borderWidth: 1, borderRadius: 6, alignItems: "center", justifyContent: "center" },
+  selectionBar: { flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingVertical: 4, borderTopWidth: StyleSheet.hairlineWidth, gap: 8 },
+  selectionAction: { paddingHorizontal: 8, minHeight: 44, justifyContent: "center" },
   // Backend picker dialog
   backendDialogOverlay: {
     flex: 1,

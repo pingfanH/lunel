@@ -1,10 +1,12 @@
 import Loading from "@/components/Loading";
 import PluginBottomBar from "@/components/PluginBottomBar";
 import PluginRenderer from "@/components/PluginRenderer";
+import { useAppSettings } from "@/contexts/AppSettingsContext";
 import { useConnection } from "@/contexts/ConnectionContext";
 import { useSessionRegistry } from "@/contexts/SessionRegistry";
 import { useTheme } from "@/contexts/ThemeContext";
 import { logger } from "@/lib/logger";
+import { notifyAgentEvent } from "@/lib/notifications";
 import { usePlugins } from "@/plugins";
 import { useFocusEffect, useRouter } from "expo-router";
 import { useDrawerStatus } from "@react-navigation/drawer";
@@ -23,7 +25,8 @@ export default function WorkspaceScreen() {
   const { colors, chatSkin } = useTheme();
   const { isLoading, openTab, openTabs, activeTabId, setActiveTab } = usePlugins();
   const { registry } = useSessionRegistry();
-  const { status, sessionState, error, isReconnecting, interactionBlockReason, disconnect, pocketServer } = useConnection();
+  const { status, sessionState, error, isReconnecting, interactionBlockReason, disconnect, pocketServer, connectionEpoch } = useConnection();
+  const { settings } = useAppSettings();
   const router = useRouter();
   const drawerStatus = useDrawerStatus();
   const { t } = useTranslation();
@@ -36,7 +39,31 @@ export default function WorkspaceScreen() {
   const reconnectRefreshRunningRef = useRef(false);
   const shouldRefreshAfterReconnectRef = useRef(false);
   const hasConnectedOnceRef = useRef(false);
+  const notifiedPocketOutage = useRef(false);
   const showConnectionNotice = status === "connecting" || isReconnecting || interactionBlockReason !== null;
+  const pocketOutage = interactionBlockReason === 'pocket-unreachable' || interactionBlockReason === 'codex-unreachable';
+  const connectionNoticeTitle = t(interactionBlockReason === 'pocket-unreachable' ? 'workspace.pocketDisconnected'
+    : interactionBlockReason === 'codex-unreachable' ? 'workspace.codexDisconnected'
+    : interactionBlockReason === 'offline' ? 'workspace.offline' : 'workspace.reconnecting');
+  const connectionNoticeBody = t(pocketOutage ? 'workspace.pocketRetrying'
+    : interactionBlockReason === 'offline' ? 'workspace.waitingConnection' : 'workspace.restoringSession');
+
+  useEffect(() => { notifiedPocketOutage.current = false; }, [connectionEpoch]);
+
+  useEffect(() => {
+    if (!pocketOutage || !pocketServer) {
+      notifiedPocketOutage.current = false;
+      return;
+    }
+    if (notifiedPocketOutage.current) return;
+    notifiedPocketOutage.current = true;
+    if (!settings.agentNotificationsEnabled) return;
+    void notifyAgentEvent({
+      key: String(Date.now()), sessionId: pocketServer, event: 'network',
+      title: connectionNoticeTitle, body: connectionNoticeBody,
+      soundEnabled: settings.agentNotificationSoundEnabled,
+    }).catch(() => {});
+  }, [pocketOutage, pocketServer, connectionEpoch, connectionNoticeTitle, connectionNoticeBody, settings.agentNotificationsEnabled, settings.agentNotificationSoundEnabled]);
 
   useEffect(() => {
     if (!pocketServer) {
@@ -104,7 +131,7 @@ export default function WorkspaceScreen() {
       hasConnectedOnceRef.current = true;
     }
 
-    if (reconnectAttemptVisibleRef.current && status !== "connected" && error && !reconnectFailureAlertVisibleRef.current) {
+    if (!pocketServer && reconnectAttemptVisibleRef.current && status !== "connected" && error && !reconnectFailureAlertVisibleRef.current) {
       reconnectFailureAlertVisibleRef.current = true;
       Alert.alert(
         t('workspace.sessionDisconnectedTitle'),
@@ -119,7 +146,7 @@ export default function WorkspaceScreen() {
     if (!isReconnectingNow) {
       reconnectAttemptVisibleRef.current = false;
     }
-  }, [error, handleGoHome, interactionBlockReason, isReconnecting, status]);
+  }, [error, handleGoHome, interactionBlockReason, isReconnecting, pocketServer, status]);
 
   useEffect(() => {
     if (status !== "connected" || !shouldRefreshAfterReconnectRef.current || reconnectRefreshRunningRef.current) {
@@ -161,6 +188,13 @@ export default function WorkspaceScreen() {
       const refreshPluginSessions = async (pluginId: string, skipSessionId?: string | null) => {
         const registration = registry[pluginId];
         if (!registration) return;
+        if (pocketServer && pluginId === 'ai') {
+          // Pocket history opens saved threads. Refresh only the selected chat.
+          if (registration.activeSessionId && registration.activeSessionId !== skipSessionId) {
+            await refreshSession(pluginId, registration.activeSessionId);
+          }
+          return;
+        }
         for (const session of registration.sessions) {
           if (session.id === skipSessionId) continue;
           await refreshSession(pluginId, session.id);
@@ -189,7 +223,7 @@ export default function WorkspaceScreen() {
     void runRefresh().finally(() => {
       reconnectRefreshRunningRef.current = false;
     });
-  }, [activeTabId, openTabs, registry, status]);
+  }, [activeTabId, openTabs, pocketServer, registry, status]);
 
   useFocusEffect(
     useCallback(() => {
@@ -225,6 +259,7 @@ export default function WorkspaceScreen() {
       {showConnectionNotice ? (
         <View
           pointerEvents="none"
+          accessibilityLiveRegion="polite"
           style={{
             position: "absolute",
             top: 0,
@@ -253,7 +288,7 @@ export default function WorkspaceScreen() {
                 textAlign: "center",
               }}
             >
-              {interactionBlockReason === "offline" ? t('workspace.offline') : t('workspace.reconnecting')}
+              {connectionNoticeTitle}
             </Text>
             <Text
               style={{
@@ -262,9 +297,7 @@ export default function WorkspaceScreen() {
                 textAlign: "center",
               }}
             >
-              {interactionBlockReason === "offline"
-                ? t('workspace.waitingConnection')
-                : t('workspace.restoringSession')}
+              {connectionNoticeBody}
             </Text>
         </View>
       ) : null}

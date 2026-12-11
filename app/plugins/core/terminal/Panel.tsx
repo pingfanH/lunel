@@ -7,10 +7,14 @@ import { useConnection } from "@/contexts/ConnectionContext";
 import { useTheme } from "@/contexts/ThemeContext";
 import {
   Canvas,
+  FontStyle,
   Group,
+  Paragraph,
   Rect,
+  Skia,
   Text as SkiaText,
-  useFont,
+  useTypeface,
+  type SkParagraph,
 } from "@shopify/react-native-skia";
 import {
   ATTR_BOLD,
@@ -81,11 +85,9 @@ import { PluginPanelProps } from "../../types";
 // Constants
 // ============================================================================
 
-const FONT_SIZE = 12;
-const CHAR_WIDTH = FONT_SIZE * 0.602; // Monospace char width ratio
-const LINE_HEIGHT = FONT_SIZE * 1.45;
+const FONT_SIZE = 14;
+const MIN_LINE_HEIGHT = Math.ceil(FONT_SIZE * 1.35);
 const MONO_FONT = "JetBrainsMonoNerdFontMono-Regular";
-const MONO_FONT_BOLD = "JetBrainsMonoNerdFontMono-Bold";
 const TERMINAL_PADDING = 8;
 const TERMINAL_PADDING_RIGHT = 16;
 const FLOATING_CONTROLS_REST_BOTTOM = 0;
@@ -223,6 +225,7 @@ function resolveColor(
 
 interface Span {
   text: string;
+  ascii: boolean;
   cells: number;
   fg: string;
   bg: string;
@@ -232,9 +235,7 @@ interface Span {
 
 function groupCellsIntoSpans(
   row: TerminalCell[],
-  rowIndex: number,
   cursorX: number,
-  cursorY: number,
   cursorStyle: number,
   terminalColors: Record<string, string>,
   reverseVideo: boolean,
@@ -247,7 +248,7 @@ function groupCellsIntoSpans(
 
   for (let x = 0; x < row.length; x++) {
     const cell = row[x];
-    const isCursor = x === cursorX && rowIndex === cursorY;
+    const isCursor = x === cursorX;
     const attrs = cell.attrs || 0;
 
     // Block cursor (styles 0, 1, 2) inverts fg/bg; underline/bar cursors use underline decoration
@@ -274,17 +275,22 @@ function groupCellsIntoSpans(
       effectiveAttrs |= ATTR_UNDERLINE;
     }
 
+    const text = cell.char || " ";
+    const ascii = text.length === 1 && text.charCodeAt(0) >= 32 && text.charCodeAt(0) <= 126;
+    // The PTY already allocates the columns for wide and combining characters.
     if (
-      current &&
+      ascii &&
+      current?.ascii &&
       current.fg === fg &&
       current.bg === bg &&
       current.attrs === effectiveAttrs
     ) {
-      current.text += cell.char || " ";
+      current.text += text;
       current.cells += 1;
     } else {
       current = {
-        text: cell.char || " ",
+        text,
+        ascii,
         cells: 1,
         fg,
         bg,
@@ -318,258 +324,158 @@ function withAlpha(color: string, alpha: number): string {
 }
 
 // ============================================================================
-// TerminalRow component
+// Terminal grid
 // ============================================================================
 
-const TerminalRow = memo(
-  ({
-    row,
-    rowIndex,
-    cursorX,
-    cursorY,
-    cursorStyle,
-    terminalColors,
-    reverseVideo,
-  }: {
-    row: TerminalCell[];
-    rowIndex: number;
-    cursorX: number;
-    cursorY: number;
-    cursorStyle: number;
-    terminalColors: Record<string, string>;
-    reverseVideo: boolean;
-  }) => {
-    const spans = groupCellsIntoSpans(
-      row,
-      rowIndex,
-      cursorX,
-      cursorY,
-      cursorStyle,
-      terminalColors,
-      reverseVideo,
-    );
+const TERMINAL_FONT_FAMILY = "Lunel Terminal";
+const PARAGRAPH_CACHE_SIZE = 128;
+const FONT_STYLES = [FontStyle.Normal, FontStyle.Bold, FontStyle.Italic, FontStyle.BoldItalic];
 
-    const bgColor = reverseVideo ? terminalColors.fg : terminalColors.bg;
+function useTerminalFont() {
+  const regular = useTypeface(MONO_FONT_ASSET);
+  const bold = useTypeface(MONO_FONT_BOLD_ASSET);
 
-    return (
-      <View style={{ height: LINE_HEIGHT, flexDirection: "row", overflow: "hidden" }}>
-        {spans.map((span, i) => {
-          const isBold = (span.attrs & ATTR_BOLD) !== 0;
-          const isDim = (span.attrs & ATTR_DIM) !== 0;
-          const isItalic = (span.attrs & ATTR_ITALIC) !== 0;
-          const isUnderline = (span.attrs & ATTR_UNDERLINE) !== 0;
-          const isStrikethrough = (span.attrs & ATTR_STRIKETHROUGH) !== 0;
+  return useMemo(() => {
+    if (!regular) return null;
 
-          return (
-            <View
-              key={i}
-              style={{
-                width: span.cells * CHAR_WIDTH,
-                minWidth: span.cells * CHAR_WIDTH,
-                overflow: "visible",
-                backgroundColor: span.bg !== bgColor ? span.bg : undefined,
-              }}
-            >
-              <Text
-                style={{
-                  fontFamily: isBold ? MONO_FONT_BOLD : MONO_FONT,
-                  fontSize: FONT_SIZE,
-                  lineHeight: LINE_HEIGHT,
-                  color: span.fg,
-                  fontStyle: isItalic ? "italic" : undefined,
-                  textDecorationLine:
-                    isUnderline && isStrikethrough
-                      ? "underline line-through"
-                      : isUnderline
-                        ? "underline"
-                        : isStrikethrough
-                          ? "line-through"
-                          : undefined,
-                  opacity: isDim ? 0.5 : undefined,
-                }}
-              >
-                {span.text}
-              </Text>
-            </View>
-          );
-        })}
-      </View>
-    );
-  },
-);
+    const fonts = [regular, bold || regular, regular, bold || regular].map((face, style) => {
+      const font = Skia.Font(face, FONT_SIZE);
+      font.setLinearMetrics(true);
+      font.setSubpixel(true);
+      if (style & 2) font.setSkewX(-0.2);
+      return font;
+    });
+    const [regularFont] = fonts;
+    const cellWidth = regularFont.getGlyphWidths(regularFont.getGlyphIDs("M"))[0];
+    const { ascent, descent, leading } = regularFont.getMetrics();
+    const lineHeight = Math.max(MIN_LINE_HEIGHT, Math.ceil(descent - ascent + Math.max(0, leading)));
+    const baseline = (lineHeight - ascent - descent) / 2;
 
-// ============================================================================
-// TerminalGrid component
-// ============================================================================
+    const family = Skia.TypefaceFontProvider.Make();
+    family.registerFont(regular, TERMINAL_FONT_FAMILY);
+    if (bold) family.registerFont(bold, TERMINAL_FONT_FAMILY);
+    const cache = new Map<string, { paragraph: SkParagraph; baseline: number }>();
 
-const TerminalGrid = memo(
-  ({
-    displayBuffer,
-    cursorX,
-    cursorY,
-    cursorStyle,
-    showCursor,
-    terminalColors,
-    reverseVideo,
-  }: {
-    displayBuffer: TerminalCell[][];
-    cursorX: number;
-    cursorY: number;
-    cursorStyle: number;
-    showCursor: boolean;
-    terminalColors: Record<string, string>;
-    reverseVideo: boolean;
-  }) => {
-    const bgColor = reverseVideo ? terminalColors.fg : terminalColors.bg;
-    return (
-      <View style={{ backgroundColor: bgColor }}>
-        {displayBuffer.map((row, y) => (
-          <TerminalRow
-            key={y}
-            row={row}
-            rowIndex={y}
-            cursorX={showCursor ? cursorX : -1}
-            cursorY={showCursor ? cursorY : -1}
-            cursorStyle={cursorStyle || 0}
-            terminalColors={terminalColors}
-            reverseVideo={reverseVideo}
-          />
-        ))}
-      </View>
-    );
-  },
-);
-TerminalGrid.displayName = "TerminalGrid";
-
-const SkiaTerminalGrid = memo(
-  ({
-    displayBuffer,
-    cursorX,
-    cursorY,
-    cursorStyle,
-    showCursor,
-    terminalColors,
-    reverseVideo,
-    width,
-    height,
-  }: {
-    displayBuffer: TerminalCell[][];
-    cursorX: number;
-    cursorY: number;
-    cursorStyle: number;
-    showCursor: boolean;
-    terminalColors: Record<string, string>;
-    reverseVideo: boolean;
-    width: number;
-    height: number;
-  }) => {
-    const regularFont = useFont(MONO_FONT_ASSET, FONT_SIZE);
-    const boldFont = useFont(MONO_FONT_BOLD_ASSET, FONT_SIZE);
-    const bgColor = reverseVideo ? terminalColors.fg : terminalColors.bg;
-
-    const rows = useMemo(
-      () =>
-        displayBuffer.map((row, y) =>
-          groupCellsIntoSpans(
-            row,
-            y,
-            showCursor ? cursorX : -1,
-            showCursor ? cursorY : -1,
-            cursorStyle,
-            terminalColors,
-            reverseVideo,
-          ),
-        ),
-      [
-        cursorStyle,
-        cursorX,
-        cursorY,
-        displayBuffer,
-        reverseVideo,
-        showCursor,
-        terminalColors,
-      ],
-    );
-
-    if (!regularFont || !boldFont) {
-      return (
-        <TerminalGrid
-          displayBuffer={displayBuffer}
-          cursorX={cursorX}
-          cursorY={cursorY}
-          cursorStyle={cursorStyle}
-          showCursor={showCursor}
-          terminalColors={terminalColors}
-          reverseVideo={reverseVideo}
-        />
-      );
+    function fallback(text: string, style: number, color: string) {
+      const key = JSON.stringify([text, style, color]);
+      const cached = cache.get(key);
+      if (cached) return cached;
+      const paragraph = Skia.ParagraphBuilder.Make({
+        maxLines: 1,
+        textStyle: {
+          color: Skia.Color(color),
+          fontFamilies: [TERMINAL_FONT_FAMILY],
+          fontSize: FONT_SIZE,
+          fontStyle: FONT_STYLES[style],
+        },
+      }, family).addText(text).build();
+      // Paragraphs shape graphemes and use system font fallback. Each one
+      // still starts at the column assigned by the PTY.
+      paragraph.layout(cellWidth * 4);
+      const result = { paragraph, baseline: paragraph.getLineMetrics()[0]?.baseline ?? baseline };
+      if (cache.size >= PARAGRAPH_CACHE_SIZE) {
+        const oldest = cache.keys().next();
+        if (!oldest.done) cache.delete(oldest.value);
+      }
+      cache.set(key, result);
+      return result;
     }
 
-    return (
-      <Canvas style={{ width, height }}>
-        <Rect x={0} y={0} width={width} height={height} color={bgColor} />
-        {rows.map((spans, rowIndex) => {
-          const textY = rowIndex * LINE_HEIGHT + FONT_SIZE;
-          const lineY = rowIndex * LINE_HEIGHT;
-          return (
-            <Group key={rowIndex}>
-              {spans.map((span, spanIndex) => {
-                const x = span.x * CHAR_WIDTH;
-                const spanWidth = span.cells * CHAR_WIDTH;
-                const isBold = (span.attrs & ATTR_BOLD) !== 0;
-                const isDim = (span.attrs & ATTR_DIM) !== 0;
-                const isUnderline = (span.attrs & ATTR_UNDERLINE) !== 0;
-                const isStrikethrough = (span.attrs & ATTR_STRIKETHROUGH) !== 0;
-                const fgColor = withAlpha(span.fg, isDim ? 0.5 : 1);
-                const font = isBold ? boldFont : regularFont;
+    return { cellWidth, lineHeight, baseline, fonts, fallback };
+  }, [regular, bold]);
+}
 
-                return (
-                  <Group key={`${rowIndex}-${spanIndex}`}>
-                    {span.bg !== bgColor ? (
-                      <Rect
-                        x={x}
-                        y={lineY}
-                        width={spanWidth}
-                        height={LINE_HEIGHT}
-                        color={span.bg}
-                      />
-                    ) : null}
-                    <SkiaText
-                      x={x}
-                      y={textY}
-                      text={span.text}
-                      font={font}
-                      color={fgColor}
-                    />
-                    {isUnderline ? (
-                      <Rect
-                        x={x}
-                        y={lineY + LINE_HEIGHT - 2}
-                        width={spanWidth}
-                        height={1}
-                        color={fgColor}
-                      />
-                    ) : null}
-                    {isStrikethrough ? (
-                      <Rect
-                        x={x}
-                        y={lineY + LINE_HEIGHT * 0.52}
-                        width={spanWidth}
-                        height={1}
-                        color={fgColor}
-                      />
-                    ) : null}
-                  </Group>
-                );
-              })}
-            </Group>
-          );
-        })}
-      </Canvas>
-    );
-  },
-);
-SkiaTerminalGrid.displayName = "SkiaTerminalGrid";
+type TerminalFont = NonNullable<ReturnType<typeof useTerminalFont>>;
+
+const SkiaTerminalRow = memo(function SkiaTerminalRow({
+  row,
+  rowIndex,
+  cursorX,
+  cursorStyle,
+  terminalColors,
+  reverseVideo,
+  font,
+}: {
+  row: TerminalCell[];
+  rowIndex: number;
+  cursorX: number;
+  cursorStyle: number;
+  terminalColors: Record<string, string>;
+  reverseVideo: boolean;
+  font: TerminalFont;
+}) {
+  const spans = groupCellsIntoSpans(row, cursorX, cursorStyle, terminalColors, reverseVideo);
+  const bgColor = reverseVideo ? terminalColors.fg : terminalColors.bg;
+  const { cellWidth, lineHeight, baseline } = font;
+  const lineY = rowIndex * lineHeight;
+
+  return (
+    <Group>
+      {/* Paint backgrounds first so the continuation cell does not cover a wide glyph. */}
+      {spans.map((span) => span.bg !== bgColor && (
+        <Rect key={span.x} x={span.x * cellWidth} y={lineY} width={span.cells * cellWidth} height={lineHeight} color={span.bg} />
+      ))}
+      {spans.map((span) => {
+        const x = span.x * cellWidth;
+        const width = span.cells * cellWidth;
+        const color = withAlpha(span.fg, span.attrs & ATTR_DIM ? 0.5 : 1);
+        const style = (span.attrs & ATTR_BOLD ? 1 : 0) | (span.attrs & ATTR_ITALIC ? 2 : 0);
+        const face = font.fonts[style];
+        let glyph: React.ReactNode = null;
+        if (span.text.trim() !== "") {
+          const single = span.text.length === ((span.text.codePointAt(0) ?? 0) > 0xffff ? 2 : 1);
+          if (span.ascii || (single && face.getGlyphIDs(span.text, 1)[0])) {
+            glyph = <SkiaText x={x} y={lineY + baseline} text={span.text} font={face} color={color} />;
+          } else {
+            const fallback = font.fallback(span.text, style, color);
+            glyph = <Paragraph x={x} y={lineY + baseline - fallback.baseline} width={cellWidth * 4} paragraph={fallback.paragraph} />;
+          }
+        }
+        return (
+          <Group key={span.x}>
+            {glyph}
+            {!!(span.attrs & ATTR_UNDERLINE) && (
+              <Rect x={x} y={lineY + lineHeight - 2} width={width} height={1} color={color} />
+            )}
+            {!!(span.attrs & ATTR_STRIKETHROUGH) && (
+              <Rect x={x} y={lineY + lineHeight * 0.52} width={width} height={1} color={color} />
+            )}
+          </Group>
+        );
+      })}
+    </Group>
+  );
+});
+
+const SkiaTerminalGrid = memo(function SkiaTerminalGrid({
+  state,
+  showCursor,
+  terminalColors,
+  font,
+}: {
+  state: TerminalState;
+  showCursor: boolean;
+  terminalColors: Record<string, string>;
+  font: TerminalFont;
+}) {
+  const bgColor = state.reverseVideo ? terminalColors.fg : terminalColors.bg;
+  return (
+    <Canvas style={{ width: state.cols * font.cellWidth, height: state.rows * font.lineHeight, backgroundColor: bgColor }}>
+      {state.buffer.map((row, y) => (
+        <SkiaTerminalRow
+          key={y}
+          row={row}
+          rowIndex={y}
+          cursorX={showCursor && y === state.cursorY ? state.cursorX : -1}
+          cursorStyle={state.cursorStyle}
+          terminalColors={terminalColors}
+          reverseVideo={state.reverseVideo}
+          font={font}
+        />
+      ))}
+    </Canvas>
+  );
+});
 
 // ============================================================================
 // Virtual Scrollbar
@@ -579,7 +485,12 @@ const MIN_THUMB_HEIGHT = 24;
 const SCROLLBAR_ZONE_WIDTH = 40;
 const THUMB_WIDTH_IDLE = 6;
 const THUMB_WIDTH_ACTIVE = 16;
-const SCROLL_DEBOUNCE_MS = 32;
+const SCROLL_INTERVAL_MS = 80;
+
+function clampScrollOffset(offset: number, scrollbackLength: number) {
+  "worklet";
+  return Math.max(0, Math.min(scrollbackLength, Math.round(offset)));
+}
 
 const VirtualScrollbar = memo(
   ({
@@ -593,14 +504,14 @@ const VirtualScrollbar = memo(
     scrollbackLength: number;
     visibleRows: number;
     scrollOffset: number;
-    onScrollOffsetChange: (offset: number) => void;
+    onScrollOffsetChange: (offset: number, final: boolean) => void;
     trackHeight: number;
     terminalColors: Record<string, string>;
   }) => {
     const maxOffset = scrollbackLength;
     const totalLines = scrollbackLength + visibleRows;
     const thumbRatio = Math.min(1, visibleRows / totalLines);
-    const thumbHeight = Math.max(MIN_THUMB_HEIGHT, trackHeight * thumbRatio);
+    const thumbHeight = Math.min(trackHeight, Math.max(MIN_THUMB_HEIGHT, trackHeight * thumbRatio));
     const maxThumbTop = Math.max(0, trackHeight - thumbHeight);
 
     const thumbY = useSharedValue(
@@ -610,94 +521,62 @@ const VirtualScrollbar = memo(
     );
     const thumbWidth = useSharedValue(THUMB_WIDTH_IDLE);
     const dragStartY = useSharedValue(0);
-    const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const lastEmittedOffset = useRef(scrollOffset);
+    const dragging = useSharedValue(false);
+    const lastOffset = useSharedValue(-1);
 
-    // Sync thumbY when scrollOffset changes externally (new content, snap-to-bottom)
     useEffect(() => {
-      thumbY.value =
-        maxOffset > 0
-          ? (1 - scrollOffset / maxOffset) * maxThumbTop
-          : maxThumbTop;
-    }, [scrollOffset, maxOffset, maxThumbTop]);
+      if (dragging.value) return;
+      thumbY.value = maxOffset > 0
+        ? (1 - scrollOffset / maxOffset) * maxThumbTop
+        : maxThumbTop;
+    }, [scrollOffset, maxOffset, maxThumbTop, dragging, thumbY]);
 
-    const emitOffset = useCallback(
-      (newThumbY: number) => {
-        const clampedY = Math.max(0, Math.min(maxThumbTop, newThumbY));
-        const scrollFraction = maxThumbTop > 0 ? 1 - clampedY / maxThumbTop : 0;
-        const newOffset = Math.round(scrollFraction * maxOffset);
-        if (newOffset === lastEmittedOffset.current) return;
-        lastEmittedOffset.current = newOffset;
-        if (debounceRef.current) clearTimeout(debounceRef.current);
-        debounceRef.current = setTimeout(() => {
-          onScrollOffsetChange(newOffset);
-        }, SCROLL_DEBOUNCE_MS);
-      },
-      [maxThumbTop, maxOffset, onScrollOffsetChange],
-    );
-
-    const jumpToY = useCallback(
-      (absoluteY: number) => {
-        // Center thumb on tap position
-        const targetY = Math.max(
-          0,
-          Math.min(maxThumbTop, absoluteY - thumbHeight / 2),
-        );
-        thumbY.value = targetY;
-        emitOffset(targetY);
-      },
-      [maxThumbTop, thumbHeight, emitOffset],
-    );
+    const emitOffset = useCallback((y: number, final: boolean) => {
+      "worklet";
+      const offset = clampScrollOffset(
+        maxThumbTop > 0 ? (1 - y / maxThumbTop) * maxOffset : 0,
+        maxOffset,
+      );
+      if (final || offset !== lastOffset.value) {
+        lastOffset.value = offset;
+        runOnJS(onScrollOffsetChange)(offset, final);
+      }
+    }, [lastOffset, maxThumbTop, maxOffset, onScrollOffsetChange]);
 
     const tapGesture = useMemo(
-      () =>
-        Gesture.Tap()
-          .onBegin(() => {
-            thumbWidth.value = withSpring(THUMB_WIDTH_ACTIVE, {
-              damping: 20,
-              stiffness: 300,
-            });
-          })
-          .onEnd((event) => {
-            runOnJS(jumpToY)(event.y);
-          })
-          .onFinalize(() => {
-            thumbWidth.value = withSpring(THUMB_WIDTH_IDLE, {
-              damping: 20,
-              stiffness: 300,
-            });
-          }),
-      [jumpToY],
+      () => Gesture.Tap().onEnd((event, success) => {
+        if (!success || maxThumbTop === 0) return;
+        thumbY.value = Math.max(0, Math.min(maxThumbTop, event.y - thumbHeight / 2));
+        emitOffset(thumbY.value, true);
+      }),
+      [emitOffset, maxThumbTop, thumbHeight, thumbY],
     );
 
     const panGesture = useMemo(
-      () =>
-        Gesture.Pan()
-          .onStart(() => {
-            dragStartY.value = thumbY.value;
-            thumbWidth.value = withSpring(THUMB_WIDTH_ACTIVE, {
-              damping: 20,
-              stiffness: 300,
-            });
-          })
-          .onUpdate((event) => {
-            const newY = dragStartY.value + event.translationY;
-            thumbY.value = Math.max(0, Math.min(maxThumbTop, newY));
-            runOnJS(emitOffset)(thumbY.value);
-          })
-          .onEnd(() => {
-            thumbWidth.value = withSpring(THUMB_WIDTH_IDLE, {
-              damping: 20,
-              stiffness: 300,
-            });
-          })
-          .onFinalize(() => {
-            thumbWidth.value = withSpring(THUMB_WIDTH_IDLE, {
-              damping: 20,
-              stiffness: 300,
-            });
-          }),
-      [maxThumbTop, emitOffset],
+      () => Gesture.Pan()
+        .enabled(maxThumbTop > 0)
+        .activeOffsetY([-5, 5])
+        .onStart(() => {
+          dragging.value = true;
+          lastOffset.value = -1;
+          dragStartY.value = thumbY.value;
+          thumbWidth.value = withSpring(THUMB_WIDTH_ACTIVE, { damping: 20, stiffness: 300 });
+        })
+        .onUpdate((event) => {
+          thumbY.value = Math.max(0, Math.min(maxThumbTop, dragStartY.value + event.translationY));
+          emitOffset(thumbY.value, false);
+        })
+        .onEnd((event, success) => {
+          if (success) {
+            thumbY.value = Math.max(0, Math.min(maxThumbTop, dragStartY.value + event.translationY));
+          }
+          emitOffset(thumbY.value, true);
+        })
+        .onFinalize(() => {
+          dragging.value = false;
+          thumbWidth.value = withSpring(THUMB_WIDTH_IDLE, { damping: 20, stiffness: 300 });
+        }),
+      [dragging, dragStartY, emitOffset, lastOffset, maxThumbTop, thumbWidth, thumbY],
     );
 
     const composedGesture = useMemo(
@@ -753,6 +632,99 @@ const VirtualScrollbar = memo(
   },
 );
 
+const TerminalViewport = memo(function TerminalViewport({
+  terminalId,
+  state,
+  exited,
+  scrollEnabled,
+  scrollOffset,
+  setScrollOffset,
+  showCursor,
+  focusInput,
+  terminalColors,
+  font,
+}: {
+  terminalId: string;
+  state: TerminalState;
+  exited: boolean;
+  scrollEnabled: boolean;
+  scrollOffset: number;
+  setScrollOffset: (terminalId: string, offset: number, final: boolean) => void;
+  showCursor: boolean;
+  focusInput: () => void;
+  terminalColors: Record<string, string>;
+  font: TerminalFont;
+}) {
+  const scrollbackLength = scrollEnabled ? state.scrollbackLength : 0;
+  const canScroll = scrollbackLength > 0;
+  const currentOffset = useSharedValue(scrollOffset);
+  const startOffset = useSharedValue(0);
+  const lastOffset = useSharedValue(0);
+  const maxOffset = useSharedValue(scrollbackLength);
+  const { lineHeight } = font;
+
+  useEffect(() => { currentOffset.value = scrollOffset; }, [currentOffset, scrollOffset]);
+  useEffect(() => { maxOffset.value = scrollbackLength; }, [maxOffset, scrollbackLength]);
+
+  const onScroll = useCallback((offset: number, final: boolean) => {
+    currentOffset.value = offset;
+    setScrollOffset(terminalId, offset, final);
+  }, [currentOffset, setScrollOffset, terminalId]);
+
+  const gesture = useMemo(() => Gesture.Race(
+    Gesture.Pan()
+      .enabled(canScroll)
+      .maxPointers(1)
+      .activeOffsetY([-7, 7])
+      .failOffsetX([-18, 18])
+      .onStart(() => {
+        startOffset.value = currentOffset.value;
+        lastOffset.value = currentOffset.value;
+      })
+      .onUpdate((event) => {
+        const offset = clampScrollOffset(startOffset.value + event.translationY / lineHeight, maxOffset.value);
+        if (offset !== lastOffset.value) {
+          lastOffset.value = offset;
+          runOnJS(onScroll)(offset, false);
+        }
+      })
+      .onEnd((event, success) => {
+        const offset = success
+          ? clampScrollOffset(startOffset.value + event.translationY / lineHeight, maxOffset.value)
+          : lastOffset.value;
+        runOnJS(onScroll)(offset, true);
+      }),
+    Gesture.Tap().maxDistance(7).enabled(!exited).onEnd((_event, success) => {
+      if (success) runOnJS(focusInput)();
+    }),
+  ), [canScroll, currentOffset, exited, focusInput, lastOffset, lineHeight, maxOffset, onScroll, startOffset]);
+
+  return (
+    <View style={{ flex: 1, backgroundColor: terminalColors.bg }}>
+      <GestureDetector gesture={gesture}>
+        <View collapsable={false} style={{ flex: 1, overflow: "hidden", padding: TERMINAL_PADDING, paddingRight: TERMINAL_PADDING_RIGHT }}>
+          <SkiaTerminalGrid
+            state={state}
+            showCursor={showCursor && !exited && state.cursorVisible && scrollOffset === 0}
+            terminalColors={terminalColors}
+            font={font}
+          />
+        </View>
+      </GestureDetector>
+      {canScroll && (
+        <VirtualScrollbar
+          scrollbackLength={scrollbackLength}
+          visibleRows={state.rows}
+          scrollOffset={Math.min(scrollOffset, scrollbackLength)}
+          onScrollOffsetChange={onScroll}
+          trackHeight={state.rows * lineHeight}
+          terminalColors={terminalColors}
+        />
+      )}
+    </View>
+  );
+});
+
 // ============================================================================
 // Terminal Toolbar
 // ============================================================================
@@ -801,6 +773,7 @@ const TerminalToolbar = memo(
     onSendQuickInput: () => void;
     quickInputRef: React.RefObject<TextInput | null>;
   }) => {
+    const { t } = useTranslation();
     const toolbarVerticalPadding = keyboardVisible ? 6 : 8;
     const [quickInputFocused, setQuickInputFocused] = useState(false);
     const micBusySpinSV = useSharedValue(0);
@@ -1329,12 +1302,15 @@ export default function TerminalPanel({
 
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeTabId, setActiveTabId] = useState("");
-  const [dimensions, setDimensions] = useState({ cols: 80, rows: 24 });
+  const [viewport, setViewport] = useState<{ width: number; height: number }>();
+  const terminalFont = useTerminalFont();
   const [cursorVisible, setCursorVisible] = useState(true);
   const [, setActiveTerminalVersion] = useState(0);
   const inputRef = useRef<TextInput>(null);
   const processedLengthRef = useRef(0);
-  const scrollOffsetRef = useRef<Map<string, number>>(new Map());
+  const scrollOffsetRef = useRef(new Map<string, number>());
+  const sentScrollOffsets = useRef(new Map<string, number>());
+  const scrollTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const terminalStatesRef = useRef<Map<string, TerminalState>>(new Map());
   const [, setScrollRenderKey] = useState(0);
   const ctrlActiveRef = useRef(false);
@@ -1427,11 +1403,12 @@ export default function TerminalPanel({
         setActiveTerminalVersion((version) => version + 1);
       }
 
-      if (state.title) {
+      const title = state.title;
+      if (title && tabs.some((tab) => tab.terminalId === terminalId && tab.title !== title)) {
         setTabs((prev) =>
           prev.map((tab) =>
-            tab.terminalId === terminalId && tab.title !== state.title
-              ? { ...tab, title: state.title }
+            tab.terminalId === terminalId && tab.title !== title
+              ? { ...tab, title }
               : tab,
           ),
         );
@@ -1449,22 +1426,54 @@ export default function TerminalPanel({
     },
   });
 
-  // Calculate terminal dimensions from container size
+  const cancelScroll = useCallback((terminalId: string) => {
+    clearTimeout(scrollTimers.current.get(terminalId));
+    scrollTimers.current.delete(terminalId);
+  }, []);
+
+  useEffect(() => {
+    const timers = scrollTimers.current;
+    return () => {
+      timers.forEach(clearTimeout);
+      timers.clear();
+    };
+  }, [isConnected]);
+
+  const setScrollOffset = useCallback((terminalId: string, offset: number, final: boolean) => {
+    if (!isConnected) return;
+    const state = terminalStatesRef.current.get(terminalId);
+    if (!state) return;
+    scrollOffsetRef.current.set(terminalId, clampScrollOffset(offset, state.scrollbackLength));
+
+    const flush = () => {
+      cancelScroll(terminalId);
+      const target = scrollOffsetRef.current.get(terminalId) ?? 0;
+      if (target !== (sentScrollOffsets.current.get(terminalId) ?? 0)) {
+        sentScrollOffsets.current.set(terminalId, target);
+        scroll(terminalId, target);
+        setScrollRenderKey((key) => key + 1);
+      }
+    };
+    if (final) flush();
+    else if (!scrollTimers.current.has(terminalId)) {
+      scrollTimers.current.set(terminalId, setTimeout(flush, SCROLL_INTERVAL_MS));
+    }
+  }, [cancelScroll, isConnected, scroll]);
+
   const onLayout = useCallback((event: LayoutChangeEvent) => {
     const { width, height } = event.nativeEvent.layout;
-    const cols = Math.max(
-      10,
-      Math.floor((width - TERMINAL_PADDING - TERMINAL_PADDING_RIGHT) / CHAR_WIDTH) - 1,
-    );
-    const rows = Math.max(
-      4,
-      Math.floor((height - TERMINAL_PADDING * 2) / LINE_HEIGHT),
-    );
-    setDimensions((prev) => {
-      if (prev.cols === cols && prev.rows === rows) return prev;
-      return { cols, rows };
-    });
+    if (width > 0 && height > 0) {
+      setViewport((previous) => previous?.width === width && previous.height === height ? previous : { width, height });
+    }
   }, []);
+
+  const cols = terminalFont && viewport
+    ? Math.max(1, Math.min(240, Math.floor((viewport.width - TERMINAL_PADDING - TERMINAL_PADDING_RIGHT) / terminalFont.cellWidth)))
+    : 80;
+  const rows = terminalFont && viewport
+    ? Math.max(1, Math.min(100, Math.floor((viewport.height - TERMINAL_PADDING * 2) / terminalFont.lineHeight)))
+    : 24;
+  const dimensions = { cols, rows };
 
   // Resize all active terminals when dimensions change
   const dimensionsRef = useRef(dimensions);
@@ -1507,10 +1516,12 @@ export default function TerminalPanel({
     resetMicEqualizer();
 
     try {
-      const terminalId = await spawn({
-        cols: dimensionsRef.current.cols,
-        rows: dimensionsRef.current.rows,
-      });
+      const initialSize = dimensionsRef.current;
+      const terminalId = await spawn(initialSize);
+      const { cols, rows } = dimensionsRef.current;
+      if (cols !== initialSize.cols || rows !== initialSize.rows) {
+        void resize(terminalId, cols, rows).catch(() => {});
+      }
       setTabs((prev) =>
         prev.map((t) => (t.id === newId ? { ...t, terminalId } : t)),
       );
@@ -1520,7 +1531,7 @@ export default function TerminalPanel({
       setTabs((prev) => prev.filter((t) => t.id !== newId));
       Alert.alert(t('common.error'), err instanceof Error ? err.message : String(err));
     }
-  }, [isConnected, spawn]);
+  }, [isConnected, resize, spawn]);
 
   const closeTab = useCallback(
     async (tabId: string) => {
@@ -1542,6 +1553,8 @@ export default function TerminalPanel({
 
       const tab = tabs.find((t) => t.id === tabId);
       if (tab?.terminalId) {
+        cancelScroll(tab.terminalId);
+        sentScrollOffsets.current.delete(tab.terminalId);
         scrollOffsetRef.current.delete(tab.terminalId);
         terminalStatesRef.current.delete(tab.terminalId);
         if (!tab.exited) {
@@ -1564,7 +1577,7 @@ export default function TerminalPanel({
         }
       }
     },
-    [tabs, activeTabId, kill],
+    [tabs, activeTabId, cancelScroll, kill],
   );
 
   // Keyboard input
@@ -1596,14 +1609,8 @@ export default function TerminalPanel({
 
   // Snap to bottom when user types (standard terminal UX)
   const snapToBottom = useCallback(() => {
-    if (!activeTab?.terminalId) return;
-    const offset = scrollOffsetRef.current.get(activeTab.terminalId) || 0;
-    if (offset > 0) {
-      scrollOffsetRef.current.set(activeTab.terminalId, 0);
-      scroll(activeTab.terminalId, 0);
-      setScrollRenderKey((k) => k + 1);
-    }
-  }, [activeTab?.terminalId, scroll]);
+    if (activeTab?.terminalId) setScrollOffset(activeTab.terminalId, 0, true);
+  }, [activeTab?.terminalId, setScrollOffset]);
 
   const handleKeyPress = useCallback(
     (e: { nativeEvent: { key: string } }) => {
@@ -2009,148 +2016,86 @@ export default function TerminalPanel({
 
       {/* Terminal Content */}
       <View style={{ flex: 1, paddingBottom: controlsReserve }}>
-        {tabs.length === 0 ? (
-          <View
-            style={{
-              flex: 1,
-              justifyContent: "center",
-              alignItems: "center",
-              gap: 20,
-            }}
-          >
-            <View style={{ alignItems: "center", gap: 8 }}>
-              <Terminal size={48} color={colors.fg.muted} strokeWidth={1.5} />
-              <Text style={{ color: colors.fg.muted, fontSize: 16, fontFamily: fonts.sans.regular }}>
-                {isConnected ? t('common.noTerminalsOpen') : t('common.notConnected')}
-              </Text>
-            </View>
-            {isConnected && (
-              <TouchableOpacity
-                onPress={createNewTab}
-                style={{
-                  alignItems: "center",
-                  backgroundColor: colors.bg.raised,
-                  paddingHorizontal: 16,
-                  paddingVertical: 10,
-                  borderRadius: 10,
-                }}
-              >
-                <Text
-                  style={{
-                    color: colors.fg.default,
-                    fontSize: 14,
-                    fontFamily: fonts.sans.medium,
-                  }}
-                >
-                  {t('common.openNewTerminal')}
-                </Text>
-              </TouchableOpacity>
-            )}
-          </View>
-        ) : (
-          tabs.map((tab) => {
-            const terminalState = tab.terminalId
-              ? terminalStatesRef.current.get(tab.terminalId)
-              : undefined;
-
-            return (
+        <View style={{ flex: 1 }} onLayout={onLayout}>
+          {tabs.length === 0 ? (
             <View
-              key={tab.id}
               style={{
                 flex: 1,
-                display: activeTabId === tab.id ? "flex" : "none",
+                justifyContent: "center",
+                alignItems: "center",
+                gap: 20,
               }}
             >
-              <TouchableOpacity
-                activeOpacity={1}
-                onPress={focusInput}
-                style={{ flex: 1 }}
-              >
-                <View
-                  onLayout={onLayout}
+              <View style={{ alignItems: "center", gap: 8 }}>
+                <Terminal size={48} color={colors.fg.muted} strokeWidth={1.5} />
+                <Text style={{ color: colors.fg.muted, fontSize: 16, fontFamily: fonts.sans.regular }}>
+                  {isConnected ? t('common.noTerminalsOpen') : t('common.notConnected')}
+                </Text>
+              </View>
+              {isConnected && (
+                <TouchableOpacity
+                  onPress={createNewTab}
                   style={{
-                    flex: 1,
-                    flexDirection: "row",
-                    backgroundColor: terminalColors.bg,
+                    alignItems: "center",
+                    backgroundColor: colors.bg.raised,
+                    paddingHorizontal: 16,
+                    paddingVertical: 10,
+                    borderRadius: 10,
                   }}
                 >
-                  {terminalState ? (
-                    <View style={{ flex: 1, overflow: "hidden", paddingLeft: TERMINAL_PADDING, paddingTop: TERMINAL_PADDING, paddingBottom: TERMINAL_PADDING }}>
-                      <SkiaTerminalGrid
-                        displayBuffer={terminalState.buffer}
-                        cursorX={terminalState.cursorX}
-                        cursorY={terminalState.cursorY}
-                        cursorStyle={terminalState.cursorStyle || 0}
-                        showCursor={
-                          cursorVisible &&
-                          !tab.exited &&
-                          terminalState.cursorVisible !== false
-                        }
-                        terminalColors={terminalColors}
-                        reverseVideo={terminalState.reverseVideo || false}
-                        width={Math.max(0, dimensions.cols * CHAR_WIDTH)}
-                        height={Math.max(0, dimensions.rows * LINE_HEIGHT)}
-                      />
-                      {terminalState.scrollbackLength > 0 && (
-                        <View
-                          style={{
-                            position: "absolute",
-                            right: 0,
-                            top: 0,
-                            width: SCROLLBAR_ZONE_WIDTH,
-                            height: dimensions.rows * LINE_HEIGHT,
-                          }}
-                          onStartShouldSetResponder={() => true}
-                        >
-                          <VirtualScrollbar
-                            scrollbackLength={terminalState.scrollbackLength}
-                            visibleRows={dimensions.rows}
-                            scrollOffset={
-                              scrollOffsetRef.current.get(
-                                tab.terminalId || "",
-                              ) || 0
-                            }
-                            onScrollOffsetChange={(offset) => {
-                              scrollOffsetRef.current.set(
-                                tab.terminalId || "",
-                                offset,
-                              );
-                              if (tab.terminalId) {
-                                scroll(tab.terminalId, offset);
-                              }
-                              setScrollRenderKey((k) => k + 1);
-                            }}
-                            trackHeight={dimensions.rows * LINE_HEIGHT}
-                            terminalColors={terminalColors}
-                          />
-                        </View>
-                      )}
-                    </View>
+                  <Text
+                    style={{
+                      color: colors.fg.default,
+                      fontSize: 14,
+                      fontFamily: fonts.sans.medium,
+                    }}
+                  >
+                    {t('common.openNewTerminal')}
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          ) : (
+            tabs.map((tab) => {
+              const terminalState = tab.terminalId
+                ? terminalStatesRef.current.get(tab.terminalId)
+                : undefined;
+
+              return (
+                <View
+                  key={tab.id}
+                  style={{
+                    flex: 1,
+                    display: activeTabId === tab.id ? "flex" : "none",
+                  }}
+                >
+                  {terminalState && terminalFont && tab.terminalId ? (
+                    <TerminalViewport
+                      terminalId={tab.terminalId}
+                      state={terminalState}
+                      exited={!!tab.exited}
+                      scrollEnabled={isConnected && !tab.exited}
+                      scrollOffset={scrollOffsetRef.current.get(tab.terminalId) ?? 0}
+                      setScrollOffset={setScrollOffset}
+                      showCursor={cursorVisible}
+                      focusInput={focusInput}
+                      terminalColors={terminalColors}
+                      font={terminalFont}
+                    />
                   ) : (
-                    <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
+                    <View style={{ flex: 1, backgroundColor: terminalColors.bg, justifyContent: "center", alignItems: "center" }}>
                       {tab.exited ? (
-                        <Text
-                          style={{
-                            fontFamily: MONO_FONT,
-                            fontSize: FONT_SIZE,
-                            color: terminalColors.fg,
-                            opacity: 0.5,
-                          }}
-                        >
-                          {`Process exited with code ${tab.exitCode ?? "?"}`}
+                        <Text style={{ fontFamily: MONO_FONT, fontSize: FONT_SIZE, color: terminalColors.fg, opacity: 0.5 }}>
+                          Process exited with code {tab.exitCode ?? "?"}
                         </Text>
-                      ) : (
-                        <Loading color={terminalColors.fg} />
-                      )}
+                      ) : <Loading color={terminalColors.fg} />}
                     </View>
                   )}
                 </View>
-                <View style={{ width: TERMINAL_PADDING_RIGHT, backgroundColor: terminalColors.bg }} />
-              </TouchableOpacity>
-            </View>
-            );
-          })
-        )}
+              );
+            })
+          )}
+        </View>
       </View>
 
       {hasBottomControls && (

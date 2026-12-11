@@ -5,6 +5,7 @@ export type AgentNotificationEvent =
   | "permission"
   | "question"
   | "complete"
+  | "stopped"
   | "error"
   | "network"
   | "retry"
@@ -24,10 +25,11 @@ const recentlyDelivered = new Set<string>();
 let notificationPermissionGranted: boolean | undefined;
 
 Notifications.setNotificationHandler({
-  handleNotification: async () => ({
+  handleNotification: async (notification) => ({
     shouldShowBanner: true,
     shouldShowList: true,
-    shouldPlaySound: true,
+    // Android uses the channel for sound; turning this off also hides the heads-up alert.
+    shouldPlaySound: Platform.OS === "android" || notification.request.content.data?.soundEnabled !== false,
     shouldSetBadge: false,
   }),
 });
@@ -42,6 +44,12 @@ export async function configureAgentNotifications() {
     vibrationPattern: [0, 250, 180, 250],
     lightColor: "#FFFFFF",
     lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+  });
+  await Notifications.setNotificationChannelAsync("codex-agent-silent", {
+    name: "Codex 会话（静音）",
+    importance: Notifications.AndroidImportance.HIGH,
+    sound: null,
+    enableVibrate: false,
   });
 }
 
@@ -89,10 +97,9 @@ export async function notifyAgentEvent({
       title,
       body,
       sound: soundEnabled,
-      data: { sessionId, event },
-      ...(Platform.OS === "android" && { channelId: "codex-agent" }),
+      data: { sessionId, event, soundEnabled },
     },
-    trigger: null,
+    trigger: Platform.OS === "android" ? { channelId: soundEnabled ? "codex-agent" : "codex-agent-silent" } : null,
   });
   return true;
 }
